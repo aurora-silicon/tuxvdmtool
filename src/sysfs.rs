@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::partner::has_typec_partner;
+use crate::partner::parse_product;
 use crate::{Error, Result};
 
 const DEBUGUSB_WAIT: Duration = Duration::from_secs(8);
@@ -223,6 +223,32 @@ pub(crate) fn get_i2c_sysfs_device(bus: &str, addr: u16) -> Option<PathBuf> {
     )))
 }
 
+/// Linux's partner on the HPM, e.g. .../0-0c/typec/port0/port0-partner.
+fn typec_partner(device: &Path) -> Option<PathBuf> {
+    let ports = fs::read_dir(device.join("typec")).ok()?;
+    ports.filter_map(|entry| entry.ok()).find_map(|port| {
+        let children = fs::read_dir(port.path()).ok()?;
+        children
+            .filter_map(|entry| entry.ok())
+            .map(|child| child.path())
+            .find(|child| {
+                child
+                    .to_str()
+                    .is_some_and(|path| path.ends_with("-partner"))
+            })
+    })
+}
+
+pub(crate) fn has_typec_partner(device: &Path) -> bool {
+    typec_partner(device).is_some()
+}
+
+/// The partner's product VDO as Linux read it, possibly some time ago.
+pub(crate) fn partner_product(device: &Path) -> Option<u32> {
+    let product = read_trimmed(&typec_partner(device)?.join("identity/product"))?;
+    parse_product(&product).filter(|&vdo| vdo != 0)
+}
+
 /// Kernel drivers for the HPMs this tool talks to: tps6598x (i2c CD321x) and
 /// sn201202x (SPMI, M3 and later).  Both are frontends of the tipd core.
 fn is_hpm_driver(name: &str) -> bool {
@@ -236,7 +262,7 @@ fn is_hpm_driver(name: &str) -> bool {
 /// physical PD contract can exist while the kernel has no Type-C partner.
 /// Rebinding only the selected HPM makes the tipd driver reread the live
 /// contract; it does not reset or unbind the host USB controller.
-fn reprobe_hpm(device: &Path) -> Result<()> {
+pub(crate) fn reprobe_hpm(device: &Path) -> Result<()> {
     if !device.exists() {
         return Ok(());
     }
@@ -278,28 +304,10 @@ fn reprobe_hpm(device: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn recover_missing_partner(device: &Path) -> Result<()> {
-    if !device.exists() || has_typec_partner(device) {
-        return Ok(());
-    }
-
-    warn!("Type-C partner is missing in Linux; recovering the selected HPM");
-    reprobe_hpm(device)
-}
-
-pub(crate) fn recover_vdm_timeout(device: &Path) -> Result<()> {
-    warn!("VDM received no reply; resynchronizing the selected HPM before one retry");
-    reprobe_hpm(device)
-}
-
-pub(crate) fn recover_debugusb_enumeration(device: &Path) -> Result<()> {
-    warn!("Recovering only the selected Type-C path before the DebugUSB retry");
-    reprobe_hpm(device)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::scratch;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -448,5 +456,32 @@ mod tests {
         assert!(is_hpm_driver("tps6598x"));
         assert!(is_hpm_driver("sn201202x"));
         assert!(!is_hpm_driver("cs42l83"));
+    }
+
+    #[test]
+    fn reads_the_partner_of_the_selected_hpm_only() {
+        let root = scratch("partner");
+        let (selected, other) = (root.join("2-0c"), root.join("0-0a"));
+        let add_partner = |device: &Path, product: &str| {
+            let identity = device.join("typec/port3/port3-partner/identity");
+            fs::create_dir_all(&identity).unwrap();
+            fs::write(identity.join("product"), product).unwrap();
+        };
+        fs::create_dir_all(selected.join("typec/port3/port3-cable")).unwrap();
+        add_partner(&other, "0x74223068\n");
+
+        assert!(!has_typec_partner(&selected));
+        assert_eq!(partner_product(&selected), None);
+        assert!(has_typec_partner(&other));
+        assert_eq!(partner_product(&other), Some(0x74223068));
+
+        /* 0x0 until Discover Identity was answered */
+        add_partner(&selected, "0x0\n");
+        assert!(has_typec_partner(&selected));
+        assert_eq!(partner_product(&selected), None);
+        add_partner(&selected, "0x73122087\n");
+        assert_eq!(partner_product(&selected), Some(0x73122087));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

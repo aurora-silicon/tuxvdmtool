@@ -3,120 +3,33 @@
  *
  * Copyright The Asahi Linux Contributors
  *
- * The Type-C partner on the selected HPM: which machine it is, whether it is
- * still the same attach, and how to get one back when the port cannot attach.
- *
- * Everything here works on the one HPM it is given (its sysfs device, its
- * debugfs node, its registers); no other port is looked at.
+ * What is attached to the selected HPM: which machine it is, whether anything
+ * may be sent to it, and how to get it back when the port cannot attach.
  */
 
-use crate::cd321x::BusDevice;
-use crate::{Error, Result};
+use crate::cd321x::{BusDevice, TPS_REG_CMD1, TPS_REG_MODE};
+use crate::run::Hpm;
+use crate::{Error, Result, ms};
 use log::{info, warn};
-use std::fs;
+use std::cell::Cell;
 use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TPS_REG_STATUS: u8 = 0x1a;
 const TPS_STATUS_PLUG_PRESENT: u32 = 1 << 0;
+const TPS_REG_RX_IDENTITY_SOP: u8 = 0x48;
 const TPS_REG_TYPEC_STATE: u8 = 0x69;
 
-pub(crate) const REPLUG_TRIES: u32 = 40;
-const REPLUG_LOG_EVERY: u32 = 5;
-/// How long a port gets to attach once the replug has let it go again.
-const REPLUG_ATTACH_WAIT: Duration = Duration::from_millis(2500);
-/// With the plug present, how long Linux gets to register the partner.
-const REPLUG_PARTNER_WAIT: Duration = Duration::from_secs(3);
-const REPLUG_POLL: Duration = Duration::from_millis(250);
-/// The kernel locks the controller again at the end of a replug.  Stay away from
-/// it until then, so that its LOCK does not end a session opened meanwhile.
-const REPLUG_RELOCK_WAIT: Duration = Duration::from_millis(1500);
-const IDENTITY_WAIT: Duration = Duration::from_secs(3);
-const IDENTITY_POLL: Duration = Duration::from_millis(100);
-
-/// The partner directory of the HPM, e.g. .../0-0c/typec/port0/port0-partner.
-fn partner_dir(device: &Path) -> Option<PathBuf> {
-    let ports = fs::read_dir(device.join("typec")).ok()?;
-    ports.filter_map(|entry| entry.ok()).find_map(|port| {
-        let children = fs::read_dir(port.path()).ok()?;
-        children
-            .filter_map(|entry| entry.ok())
-            .find(|child| {
-                child
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.ends_with("-partner"))
-            })
-            .map(|child| child.path())
-    })
-}
-
-pub(crate) fn has_typec_partner(device: &Path) -> bool {
-    partner_dir(device).is_some()
-}
-
-/// Identifies one registration of the partner: the kernel gives the partner of a
-/// fresh attach a new sysfs directory, and with it a new inode number.
-pub(crate) fn partner_generation(device: &Path) -> Option<u64> {
-    Some(fs::metadata(partner_dir(device)?).ok()?.ino())
-}
-
-/// The partner's product VDO, e.g. 0x74223068.  `None` without a partner, and
-/// until the partner has answered Discover Identity.
-pub(crate) fn partner_product(device: &Path) -> Option<u32> {
-    let product = fs::read_to_string(partner_dir(device)?.join("identity/product")).ok()?;
-    parse_product(product.trim()).ok().filter(|&vdo| vdo != 0)
-}
+/// How long an attached partner gets to answer Discover Identity.
+const IDENTITY_WAIT: Duration = ms(3000, 100);
+const IDENTITY_POLL: Duration = ms(100, 10);
 
 /// A product VDO as sysfs prints it, with or without the 0x.
-pub(crate) fn parse_product(value: &str) -> Result<u32> {
-    let digits = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .unwrap_or(value);
-    if digits.starts_with('+') {
-        return Err(Error::InvalidArgument);
-    }
-    u32::from_str_radix(digits, 16).map_err(Error::Parse)
-}
-
-/// The partner's product VDO, waiting a moment for an identity that is still to come.
-pub(crate) fn wait_for_product(device: &Path) -> Option<u32> {
-    wait_for_product_with(device, &mut |wait| thread::sleep(wait))
-}
-
-fn wait_for_product_with(device: &Path, sleep: &mut dyn FnMut(Duration)) -> Option<u32> {
-    let mut waited = Duration::ZERO;
-    loop {
-        let product = partner_product(device);
-        if product.is_some() || !has_typec_partner(device) || waited >= IDENTITY_WAIT {
-            return product;
-        }
-        sleep(IDENTITY_POLL);
-        waited += IDENTITY_POLL;
-    }
-}
-
-/// Refuse a partner that is not the expected machine, or cannot be told.
-pub(crate) fn require_product(device: &Path, expected: u32) -> Result<()> {
-    require_product_with(device, expected, &mut |wait| thread::sleep(wait))
-}
-
-fn require_product_with(
-    device: &Path,
-    expected: u32,
-    sleep: &mut dyn FnMut(Duration),
-) -> Result<()> {
-    match wait_for_product_with(device, sleep) {
-        Some(found) if found == expected => {
-            info!("Type-C partner product {found:#010x} is the expected one");
-            Ok(())
-        }
-        found => Err(Error::WrongPartner { expected, found }),
-    }
+pub(crate) fn parse_product(value: &str) -> Option<u32> {
+    let digits = value.strip_prefix("0x").unwrap_or(value);
+    let hex = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
 }
 
 /// The plug-present bit, or `None` if the status register cannot be read.
@@ -124,6 +37,99 @@ pub(crate) fn plug_present(bus: &mut dyn BusDevice) -> Option<bool> {
     let mut status = [0u8; 4];
     bus.read_block(TPS_REG_STATUS, &mut status).ok()?;
     Some(u32::from_le_bytes(status) & TPS_STATUS_PLUG_PRESENT != 0)
+}
+
+/// The product VDO in the controller's own copy of the partner's identity (a status byte,
+/// then ID header, cert stat and product), `None` while it has none.
+fn rx_product(bus: &mut dyn BusDevice) -> Result<Option<u32>> {
+    let mut identity = [0u8; 25];
+    bus.read_block(TPS_REG_RX_IDENTITY_SOP, &mut identity)?;
+    let product = u32::from_le_bytes(identity[9..13].try_into().unwrap());
+    Ok((product != 0).then_some(product))
+}
+
+/// Decides, before every single VDM, whether it may be sent.
+pub(crate) struct Guard<'a> {
+    pub(crate) hpm: &'a dyn Hpm,
+    /// The only product anything is sent to.
+    pub(crate) expected: Cell<Option<u32>>,
+    /// Nothing is sent after this.
+    pub(crate) deadline: Instant,
+    /// A VDM has been submitted in this run.
+    pub(crate) sent: Cell<bool>,
+    /// This run has rebound or replugged the port, so a detach proves nothing.
+    pub(crate) disturbed: Cell<bool>,
+    reported: Cell<bool>,
+}
+
+impl<'a> Guard<'a> {
+    pub(crate) fn new(hpm: &'a dyn Hpm, expected: Option<u32>, deadline: Instant) -> Self {
+        Self {
+            hpm,
+            expected: Cell::new(expected),
+            deadline,
+            sent: Cell::new(false),
+            disturbed: Cell::new(false),
+            reported: Cell::new(false),
+        }
+    }
+
+    /// The product of what is plugged in now, and whether the controller itself told it
+    /// (otherwise it is the identity Linux read at some earlier time).
+    pub(crate) fn product(&self, bus: &mut dyn BusDevice) -> Option<(u32, bool)> {
+        if plug_present(bus) != Some(true) {
+            return None;
+        }
+        match rx_product(bus) {
+            Ok(live) => Some((live?, true)),
+            Err(_) => Some((self.hpm.cached_product()?, false)),
+        }
+    }
+
+    /// To be called right before each send: refuse it when it is too late, or when the
+    /// expected partner is not what is attached now.
+    pub(crate) fn check(&self, bus: &mut dyn BusDevice) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let seen = match self.expected.get() {
+                Some(_) => self.product(bus),
+                None => None,
+            };
+            if Instant::now() >= self.deadline {
+                return Err(Error::DeadlinePassed);
+            }
+            let Some(expected) = self.expected.get() else {
+                return Ok(());
+            };
+            let wrong = |found| Error::WrongPartner { expected, found };
+            match seen {
+                Some((found, _)) if found != expected => return Err(wrong(Some(found))),
+                Some((found, live)) => {
+                    // Linux can still show an earlier partner; then they disagree.
+                    let cached = self.hpm.cached_product();
+                    if cached.is_some_and(|cached| cached != expected) {
+                        return Err(wrong(cached));
+                    }
+                    self.report(found, live);
+                    return Ok(());
+                }
+                None if start.elapsed() >= IDENTITY_WAIT => return Err(wrong(None)),
+                None => thread::sleep(IDENTITY_POLL),
+            }
+        }
+    }
+
+    fn report(&self, product: u32, live: bool) {
+        if self.reported.replace(true) {
+        } else if live {
+            info!("Partner product {product:#010x} is the expected one (read from the controller)");
+        } else {
+            warn!(
+                "Partner product {product:#010x} is the expected one by Linux's cached identity \
+                 only; the controller does not show one"
+            );
+        }
+    }
 }
 
 /*
@@ -164,15 +170,18 @@ fn port_state(state: u8) -> &'static str {
     }
 }
 
-/// The Type-C state register in words, bytes printed in register order.
-fn describe_typec_state(state: [u8; 4]) -> String {
-    let [pd_pin, cc1, cc2, port] = state;
-    let pd_pin = match pd_pin {
-        0 => "none",
-        1 => "CC1",
-        2 => "CC2",
-        _ => "reserved",
+/// One line about why the port has no partner.
+pub(crate) fn describe_port(bus: &mut dyn BusDevice) -> String {
+    let plug = match plug_present(bus) {
+        Some(true) => "plug present",
+        Some(false) => "no plug present",
+        None => "plug status unreadable",
     };
+    let mut state = [0u8; 4];
+    if let Err(err) = bus.read_block(TPS_REG_TYPEC_STATE, &mut state) {
+        return format!("{plug}, Type-C state unreadable: {err}");
+    }
+    let [_, cc1, cc2, port] = state;
     let hint = match (port, cc1.max(cc2)) {
         (0x65, 3..=5) => {
             "; the partner offers to be the source but there is no VBUS yet, so the attach \
@@ -182,386 +191,378 @@ fn describe_typec_state(state: [u8; 4]) -> String {
         _ => "",
     };
     format!(
-        "port state {port:#04x} {}, CC1 {}, CC2 {}, PD on {pd_pin}{hint}",
+        "{plug}, Type-C state {TPS_REG_TYPEC_STATE:#04x} = {:08x}: port state {port:#04x} {}, \
+         CC1 {}, CC2 {}{hint}",
+        u32::from_be_bytes(state),
         port_state(port),
         cc_pin_state(cc1),
         cc_pin_state(cc2)
     )
 }
 
-/// One line about why the port has no partner.
-pub(crate) fn describe_port(bus: &mut dyn BusDevice) -> String {
-    let plug = match plug_present(bus) {
-        Some(true) => "plug present",
-        Some(false) => "no plug present",
-        None => "plug status unreadable",
-    };
-    let mut state = [0u8; 4];
-    match bus.read_block(TPS_REG_TYPEC_STATE, &mut state) {
-        Ok(()) => {
-            let hex: String = state.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!(
-                "{plug}, Type-C state {TPS_REG_TYPEC_STATE:#04x} = {hex}: {}",
-                describe_typec_state(state)
-            )
-        }
-        Err(err) => format!("{plug}, Type-C state {TPS_REG_TYPEC_STATE:#04x} unreadable: {err:?}"),
-    }
+const REPLUG_TRIES: u32 = 40;
+const REPLUG_LOG_EVERY: u32 = 5;
+/// How long a port gets to attach after a replug.  Longer than the kernel needs to end the
+/// replug (2 s for the mode, then LOCK).
+const REPLUG_ATTACH_WAIT: Duration = Duration::from_secs(4);
+/// The port has to be at rest for this long before it is used or replugged again.  Longer
+/// than the kernel's pause between two LOCK tries at the end of a replug (0.5 s); a replug
+/// that was queued behind that one starts at once, and is seen.
+const REPLUG_QUIET: Duration = Duration::from_secs(1);
+const REPLUG_POLL: Duration = Duration::from_millis(50);
+
+/// The port, between two replugs.
+pub(crate) struct Look {
+    /// A plug, and the identity of what is behind it.
+    pub(crate) attached: bool,
+    /// In APP mode with no command running, as it is not while the kernel replugs it.
+    pub(crate) idle: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Attach {
-    None,
-    /// The controller sees a plug; Linux has no partner (yet).
-    Plug,
-    Partner,
-}
-
-/// What the replug loop needs from a port; the real one is in main.rs.
+/// What the replug loop needs from a port.
 pub(crate) trait ReplugPort {
     /// Disconnect the port for `seconds` and let it attach again.
     fn replug(&mut self, seconds: u8) -> io::Result<()>;
-    fn attach(&mut self) -> Attach;
+    fn look(&mut self) -> Look;
+    /// The time to wait for a partner is over.
+    fn expired(&self) -> bool;
     fn sleep(&mut self, time: Duration) {
-        thread::sleep(time);
+        thread::sleep(if cfg!(test) { time / 100 } else { time });
     }
 }
 
-/// Replug the port until a partner attaches.
+/// The real one.
+pub(crate) struct LivePort<'a> {
+    pub(crate) guard: &'a Guard<'a>,
+    pub(crate) bus: Box<dyn BusDevice>,
+    pub(crate) until: Instant,
+}
+
+impl ReplugPort for LivePort<'_> {
+    fn replug(&mut self, seconds: u8) -> io::Result<()> {
+        self.guard.hpm.replug(seconds)
+    }
+
+    fn look(&mut self) -> Look {
+        let mut read = |reg| {
+            let mut value = [0u8; 4];
+            self.bus.read_block(reg, &mut value).ok().map(|()| value)
+        };
+        let idle = read(TPS_REG_MODE) == Some(*b"APP ") && read(TPS_REG_CMD1) == Some([0; 4]);
+        Look {
+            attached: self.guard.product(&mut *self.bus).is_some(),
+            idle,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.until
+    }
+}
+
+/// Replug the port until a partner stays attached.
 ///
 /// A hung machine can hold its CC pins as a source with VBUS off.  This port then
 /// stays in AttachWait.SNK for good, and neither a driver rebind nor a controller
 /// reset changes that.  Each replug runs the Type-C role toggling again, and some
 /// time this port wins the source role.
 ///
-/// Returns the number of replugs it took, or `None` if no partner attached.
+/// Returns the number of replugs it took, or `None` if no partner stayed.
 pub(crate) fn replug_until_attached(name: &str, port: &mut dyn ReplugPort) -> Option<u32> {
-    if port.attach() != Attach::None {
-        return Some(0);
-    }
-    warn!("{name}: replugging the port until a partner attaches (up to {REPLUG_TRIES} tries)");
-    for attempt in 1..=REPLUG_TRIES {
-        let seconds = ((attempt - 1) % 3 + 1) as u8;
-        if attempt % REPLUG_LOG_EVERY == 0 {
-            info!("{name}: replug try {attempt}/{REPLUG_TRIES} ({seconds} s)");
-        }
-        match port.replug(seconds) {
-            Ok(()) => {}
-            /* One is queued already; it counts as this try */
-            Err(err) if err.kind() == io::ErrorKind::ResourceBusy => {}
-            Err(err) => {
-                warn!("{name}: the kernel refused the replug: {err}");
-                return None;
+    for attempt in 0..=REPLUG_TRIES {
+        let mut wait = REPLUG_QUIET;
+        if attempt > 0 {
+            let seconds = ((attempt - 1) % 3 + 1) as u8;
+            if attempt % REPLUG_LOG_EVERY == 0 || attempt == 1 {
+                info!("{name}: replug try {attempt}/{REPLUG_TRIES} ({seconds} s)");
             }
-        }
-        port.sleep(Duration::from_secs(seconds.into()));
-        if wait_for_attach(port) != Attach::None {
-            port.sleep(REPLUG_RELOCK_WAIT);
-            if port.attach() != Attach::None {
-                info!("{name}: attached after {attempt} replugs");
-                return Some(attempt);
+            match port.replug(seconds) {
+                // Somebody else's is queued; it counts as this try.
+                Err(err) if err.kind() == io::ErrorKind::ResourceBusy => {}
+                Err(err) => {
+                    warn!("{name}: cannot replug the port: {err}");
+                    return None;
+                }
+                Ok(()) => {}
             }
+            port.sleep(Duration::from_secs(seconds.into()));
+            wait = REPLUG_ATTACH_WAIT;
+        }
+        if settle(port, wait) {
+            return Some(attempt);
+        }
+        if port.expired() {
+            break;
         }
     }
     None
 }
 
-/// Wait for an attach; once there is a plug, for its partner as well.
-fn wait_for_attach(port: &mut dyn ReplugPort) -> Attach {
-    let mut left = REPLUG_ATTACH_WAIT;
-    let mut plugged = false;
+/// Wait until a partner stays attached to a port at rest (true), or until the port is at
+/// rest without one (false).
+fn settle(port: &mut dyn ReplugPort, wait: Duration) -> bool {
+    let (mut waited, mut idle, mut attached) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     loop {
-        let attach = port.attach();
-        match attach {
-            Attach::Partner => return attach,
-            Attach::Plug if !plugged => {
-                plugged = true;
-                left = REPLUG_PARTNER_WAIT;
+        let now = port.look();
+        let held = |time: Duration, holds| {
+            if holds {
+                time + REPLUG_POLL
+            } else {
+                Duration::ZERO
             }
-            _ => {}
+        };
+        idle = held(idle, now.idle);
+        attached = held(attached, now.idle && now.attached);
+        if attached >= REPLUG_QUIET {
+            return true;
         }
-        if left.is_zero() {
-            return attach;
+        if waited >= wait && idle >= REPLUG_QUIET && attached.is_zero() || port.expired() {
+            return false;
         }
         port.sleep(REPLUG_POLL);
-        left = left.saturating_sub(REPLUG_POLL);
+        waited += REPLUG_POLL;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scratch;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use crate::testing::{Fake, MINI, OTHER};
 
-    #[derive(Default)]
-    struct Log {
+    /// A port in simulated time.  `states` is what it looks like from some time after its
+    /// Nth replug on; before the first entry it is at rest with nothing attached.
+    struct Port {
         replugs: Vec<u8>,
+        since: Duration,
         slept: Duration,
-    }
-
-    /// Attaches on the `attach_on`th replug, or for a moment on the `blip_on`th.
-    struct MockPort {
-        log: Rc<RefCell<Log>>,
-        attach_on: usize,
-        attach_as: Attach,
-        blip_on: usize,
-        busy_on: usize,
-        blips_left: u32,
+        limit: Duration,
+        states: Vec<(usize, u64, bool, bool)>,
         error: Option<i32>,
     }
 
-    fn mock_port(attach_on: usize) -> (MockPort, Rc<RefCell<Log>>) {
-        let log = Rc::new(RefCell::new(Log::default()));
-        let port = MockPort {
-            log: log.clone(),
-            attach_on,
-            attach_as: Attach::Partner,
-            blip_on: 0,
-            busy_on: 0,
-            blips_left: 2,
+    fn port(states: &[(usize, u64, bool, bool)]) -> Port {
+        Port {
+            replugs: Vec::new(),
+            since: Duration::ZERO,
+            slept: Duration::ZERO,
+            limit: Duration::from_secs(600),
+            states: states.to_vec(),
             error: None,
-        };
-        (port, log)
+        }
     }
 
-    impl ReplugPort for MockPort {
+    impl ReplugPort for Port {
         fn replug(&mut self, seconds: u8) -> io::Result<()> {
             if let Some(errno) = self.error {
                 return Err(io::Error::from_raw_os_error(errno));
             }
-            let mut log = self.log.borrow_mut();
-            log.replugs.push(seconds);
-            if log.replugs.len() == self.busy_on {
-                return Err(io::Error::from_raw_os_error(16));
-            }
+            assert!(self.look().idle, "replugged while a replug was running");
+            self.replugs.push(seconds);
+            self.since = Duration::ZERO;
             Ok(())
         }
 
-        fn attach(&mut self) -> Attach {
-            let replugs = self.log.borrow().replugs.len();
-            if replugs == self.blip_on && self.blips_left > 0 && replugs > 0 {
-                self.blips_left -= 1;
-                return Attach::Plug;
-            }
-            if replugs >= self.attach_on {
-                self.attach_as
-            } else {
-                Attach::None
-            }
+        fn look(&mut self) -> Look {
+            let now = (self.replugs.len(), self.since.as_millis() as u64);
+            let state = self.states.iter().rev().find(|s| (s.0, s.1) <= now);
+            let &(_, _, attached, idle) = state.unwrap_or(&(0, 0, false, true));
+            Look { attached, idle }
+        }
+
+        fn expired(&self) -> bool {
+            self.slept >= self.limit
         }
 
         fn sleep(&mut self, time: Duration) {
-            self.log.borrow_mut().slept += time;
+            self.since += time;
+            self.slept += time;
         }
     }
 
     #[test]
     fn replugs_until_the_partner_attaches() {
-        /* The J714s/J516s case: the 7th replug won the source role */
-        let (mut port, log) = mock_port(7);
+        // The J714s/J516s case: the 7th replug won the source role.
+        let mut port = port(&[(7, 1200, true, true)]);
         assert_eq!(replug_until_attached("2-0c", &mut port), Some(7));
-        assert_eq!(log.borrow().replugs, vec![1, 2, 3, 1, 2, 3, 1]);
-    }
-
-    #[test]
-    fn accepts_a_plug_that_linux_has_no_partner_for() {
-        let (mut port, log) = mock_port(2);
-        port.attach_as = Attach::Plug;
-        assert_eq!(replug_until_attached("2-0c", &mut port), Some(2));
-        assert_eq!(log.borrow().replugs, vec![1, 2]);
-    }
-
-    #[test]
-    fn goes_on_after_a_plug_that_does_not_stay() {
-        let (mut port, log) = mock_port(5);
-        port.blip_on = 2;
-        assert_eq!(replug_until_attached("2-0c", &mut port), Some(5));
-        assert_eq!(log.borrow().replugs, vec![1, 2, 3, 1, 2]);
-    }
-
-    #[test]
-    fn counts_a_busy_replug_as_a_try() {
-        let (mut port, log) = mock_port(3);
-        port.busy_on = 1;
-        assert_eq!(replug_until_attached("2-0c", &mut port), Some(3));
-        assert_eq!(log.borrow().replugs, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn replugging_is_bounded() {
-        let (mut port, log) = mock_port(usize::MAX);
-        assert_eq!(replug_until_attached("2-0c", &mut port), None);
-        let log = log.borrow();
-        assert_eq!(log.replugs.len(), 40);
-        assert!(log.replugs.iter().all(|s| (1..=3).contains(s)));
-        assert!(log.slept < Duration::from_secs(240));
-    }
-
-    #[test]
-    fn stops_when_the_kernel_refuses_a_replug() {
-        let (mut port, log) = mock_port(1);
-        port.error = Some(95); // EOPNOTSUPP
-        assert_eq!(replug_until_attached("2-0c", &mut port), None);
-        assert!(log.borrow().replugs.is_empty());
+        assert_eq!(port.replugs, vec![1, 2, 3, 1, 2, 3, 1]);
     }
 
     #[test]
     fn leaves_an_attached_port_alone() {
-        let (mut port, log) = mock_port(0);
+        let mut port = port(&[(0, 0, true, true)]);
         assert_eq!(replug_until_attached("2-0c", &mut port), Some(0));
-        assert!(log.borrow().replugs.is_empty());
-    }
-
-    fn add_partner(device: &Path, product: &str) -> PathBuf {
-        let partner = device.join("typec/port3/port3-partner");
-        fs::create_dir_all(partner.join("identity")).unwrap();
-        fs::write(partner.join("identity/product"), product).unwrap();
-        partner
+        assert!(port.replugs.is_empty());
     }
 
     #[test]
-    fn reads_the_partner_of_the_selected_hpm_only() {
-        let root = scratch("partner");
-        let selected = root.join("2-0c");
-        let other = root.join("0-0a");
-        fs::create_dir_all(selected.join("typec/port3/port3-cable")).unwrap();
-        add_partner(&other, "0x74223068\n");
-
-        assert!(!has_typec_partner(&selected));
-        assert_eq!(partner_product(&selected), None);
-        assert_eq!(partner_generation(&selected), None);
-        assert!(has_typec_partner(&other));
-        assert_eq!(partner_product(&other), Some(0x74223068));
-
-        let partner = add_partner(&selected, "0x73122087\n");
-        assert_eq!(partner_product(&selected), Some(0x73122087));
-
-        /* A fresh attach is a new directory; made first so that no inode is reused */
-        let first = partner_generation(&selected).unwrap();
-        let fresh = root.join("fresh");
-        fs::create_dir_all(&fresh).unwrap();
-        fs::remove_dir_all(&partner).unwrap();
-        assert_eq!(partner_generation(&selected), None);
-        fs::rename(&fresh, &partner).unwrap();
-        assert!(partner_generation(&selected).is_some_and(|second| second != first));
-
-        fs::remove_dir_all(root).unwrap();
+    fn goes_on_after_an_attach_that_does_not_stay() {
+        let mut port = port(&[
+            (2, 2100, true, true),
+            (2, 2900, false, true),
+            (3, 3100, true, true),
+        ]);
+        assert_eq!(replug_until_attached("2-0c", &mut port), Some(3));
     }
 
     #[test]
-    fn refuses_a_partner_that_is_not_the_expected_one() {
-        let root = scratch("expect");
-        let device = root.join("2-0c");
-        fs::create_dir_all(device.join("typec/port3")).unwrap();
-        let no_wait = &mut |_: Duration| panic!("nothing to wait for");
-
-        assert!(matches!(
-            require_product_with(&device, 0x74223068, no_wait),
-            Err(Error::WrongPartner {
-                expected: 0x74223068,
-                found: None
-            })
-        ));
-
-        add_partner(&device, "0x73122087\n");
-        assert!(matches!(
-            require_product_with(&device, 0x74223068, no_wait),
-            Err(Error::WrongPartner {
-                expected: 0x74223068,
-                found: Some(0x73122087)
-            })
-        ));
-        require_product_with(&device, 0x73122087, no_wait).unwrap();
-
-        fs::remove_dir_all(root).unwrap();
+    fn does_not_use_a_port_whose_replug_is_still_running() {
+        // Attached at 1.1 s, but a queued replug runs from 1.6 s to 5 s and ends attached.
+        let mut port = port(&[
+            (1, 1100, true, true),
+            (1, 1600, false, false),
+            (1, 5000, true, false),
+            (1, 9000, true, true),
+        ]);
+        assert_eq!(replug_until_attached("2-0c", &mut port), Some(1));
+        assert!(
+            port.since >= Duration::from_millis(9900),
+            "{:?}",
+            port.since
+        );
     }
 
     #[test]
-    fn waits_for_the_identity_and_refuses_without_one() {
-        let root = scratch("identity");
-        let device = root.join("2-0c");
-        /* sysfs shows 0x0 until Discover Identity was answered */
-        let partner = add_partner(&device, "0x0\n");
+    fn replugs_again_only_at_rest() {
+        // The first one takes 12 s to end; Port::replug() asserts that it did.
+        let mut port = port(&[(1, 0, false, false), (1, 12000, false, true)]);
+        port.limit = Duration::from_secs(20);
+        assert_eq!(replug_until_attached("2-0c", &mut port), None);
+        assert!(port.replugs.len() >= 2);
+    }
 
-        let mut slept = Duration::ZERO;
-        assert!(matches!(
-            require_product_with(&device, 0x74223068, &mut |time| slept += time),
-            Err(Error::WrongPartner { found: None, .. })
-        ));
-        assert_eq!(slept, IDENTITY_WAIT);
+    #[test]
+    fn replugging_is_bounded_by_tries_and_time() {
+        let mut tries = port(&[]);
+        assert_eq!(replug_until_attached("2-0c", &mut tries), None);
+        assert_eq!(tries.replugs.len(), 40);
 
-        let mut sleeps = 0;
-        require_product_with(&device, 0x74223068, &mut |_| {
-            sleeps += 1;
-            if sleeps == 3 {
-                fs::write(partner.join("identity/product"), "0x74223068\n").unwrap();
-            }
-        })
-        .unwrap();
-        assert_eq!(sleeps, 3);
+        let mut time = port(&[]);
+        time.limit = Duration::from_secs(30);
+        assert_eq!(replug_until_attached("2-0c", &mut time), None);
+        assert!(time.slept < Duration::from_secs(37), "{:?}", time.slept);
 
-        fs::remove_dir_all(root).unwrap();
+        // A port that flickers for good
+        let flicker: Vec<_> = (0..4000).map(|i| (0, i * 100, i % 2 == 0, true)).collect();
+        let mut flicker = port(&flicker);
+        flicker.limit = Duration::from_secs(30);
+        assert_eq!(replug_until_attached("2-0c", &mut flicker), None);
+        assert!(flicker.slept < Duration::from_secs(37));
+    }
+
+    #[test]
+    fn a_busy_replug_is_a_try_and_a_refused_one_the_end() {
+        for (errno, replugs) in [(16, Some(40)), (95, Some(0)), (2, Some(0))] {
+            let mut port = port(&[]);
+            port.error = Some(errno);
+            assert_eq!(replug_until_attached("2-0c", &mut port), None);
+            let long = port.slept > Duration::from_secs(100);
+            assert_eq!(long, replugs == Some(40), "errno {errno}");
+        }
     }
 
     #[test]
     fn parses_product_vdos() {
-        assert_eq!(parse_product("0x74223068").unwrap(), 0x74223068);
-        assert_eq!(parse_product("74223068").unwrap(), 0x74223068);
+        assert_eq!(parse_product("0x74223068"), Some(0x74223068));
+        assert_eq!(parse_product("74223068"), Some(0x74223068));
         for bad in ["", "0x", "mini", "0x742230680", "+74223068"] {
-            assert!(parse_product(bad).is_err(), "{bad:?}");
+            assert_eq!(parse_product(bad), None, "{bad:?}");
         }
     }
 
-    struct Registers {
-        status: u32,
-        typec_state: Option<[u8; 4]>,
+    fn check(fake: &Fake) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        Guard::new(fake, Some(MINI), deadline).check(&mut *fake.open().unwrap())
     }
 
-    impl BusDevice for Registers {
-        fn write_block(&mut self, _reg: u8, _data: &[u8]) -> Result<()> {
-            Err(Error::FeatureMissing)
+    #[test]
+    fn accepts_only_the_expected_partner() {
+        let fake = Fake::new(MINI);
+        check(&fake).unwrap();
+
+        // The controller knows better than Linux, and the other way round
+        for (live, cached) in [(OTHER, Some(MINI)), (OTHER, None), (MINI, Some(OTHER))] {
+            fake.world().live = Some(Some(live));
+            fake.world().cached = cached;
+            let found = Some(OTHER);
+            assert!(
+                matches!(check(&fake), Err(Error::WrongPartner { expected: MINI, found: f }) if f == found)
+            );
         }
 
-        fn read_block(&mut self, reg: u8, buf: &mut [u8]) -> Result<()> {
-            match (reg, self.typec_state) {
-                (TPS_REG_STATUS, _) => buf.copy_from_slice(&self.status.to_le_bytes()),
-                (TPS_REG_TYPEC_STATE, Some(state)) => buf.copy_from_slice(&state),
-                _ => return Err(Error::I2C),
-            }
-            Ok(())
+        // Linux has not read it yet
+        fake.world().live = Some(Some(MINI));
+        fake.world().cached = None;
+        check(&fake).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_partner_that_cannot_be_told() {
+        // No plug, whatever the stale identities say
+        let fake = Fake::new(MINI);
+        fake.world().plug = false;
+        assert!(matches!(
+            check(&fake),
+            Err(Error::WrongPartner { found: None, .. })
+        ));
+
+        // The controller has no identity (yet); Linux's is an earlier partner's
+        let fake = Fake::new(MINI);
+        fake.world().live = Some(None);
+        assert!(matches!(
+            check(&fake),
+            Err(Error::WrongPartner { found: None, .. })
+        ));
+
+        // A controller without the register: Linux's identity is all there is
+        let fake = Fake::new(MINI);
+        fake.world().live = None;
+        check(&fake).unwrap();
+        fake.world().cached = None;
+        assert!(matches!(
+            check(&fake),
+            Err(Error::WrongPartner { found: None, .. })
+        ));
+    }
+
+    #[test]
+    fn refuses_after_the_deadline() {
+        let fake = Fake::new(MINI);
+        for expected in [None, Some(MINI)] {
+            let guard = Guard::new(&fake, expected, Instant::now());
+            let result = guard.check(&mut *fake.open().unwrap());
+            assert!(matches!(result, Err(Error::DeadlinePassed)));
         }
     }
 
     #[test]
     fn explains_the_cc_state() {
-        /* A hung J516s holding 3 A Rp with VBUS off */
-        let stuck = describe_port(&mut Registers {
-            status: 0,
-            typec_state: Some([0x00, 0x00, 0x05, 0x65]),
-        });
-        assert!(stuck.contains("no plug present"), "{stuck}");
-        assert!(stuck.contains("0x69 = 00000565"), "{stuck}");
-        assert!(stuck.contains("0x65 AttachWait.SNK"), "{stuck}");
-        assert!(stuck.contains("CC2 3.0 A Rp"), "{stuck}");
-        assert!(stuck.contains("no VBUS"), "{stuck}");
+        // A hung J516s holding 3 A Rp with VBUS off
+        let fake = Fake::new(MINI);
+        fake.world().plug = false;
+        fake.world().typec_state = [0x00, 0x00, 0x05, 0x65];
+        let stuck = describe_port(&mut *fake.open().unwrap());
+        for part in [
+            "no plug present",
+            "0x69 = 00000565",
+            "0x65 AttachWait.SNK",
+            "CC2 3.0 A Rp",
+            "no VBUS",
+        ] {
+            assert!(stuck.contains(part), "{stuck}");
+        }
 
-        /* The same port after the replug that won the source role */
-        let attached = describe_port(&mut Registers {
-            status: 1,
-            typec_state: Some([0x02, 0x00, 0x02, 0x60]),
-        });
-        assert!(attached.starts_with("plug present"), "{attached}");
-        assert!(attached.contains("0x60 Attached.SRC"), "{attached}");
-        assert!(attached.contains("CC2 Rd"), "{attached}");
-        assert!(attached.contains("PD on CC2"), "{attached}");
+        // The same port after the replug that won the source role
+        fake.world().plug = true;
+        fake.world().typec_state = [0x02, 0x00, 0x02, 0x60];
+        let attached = describe_port(&mut *fake.open().unwrap());
+        for part in [
+            "plug present",
+            "0x69 = 02000260",
+            "0x60 Attached.SRC",
+            "CC2 Rd",
+        ] {
+            assert!(attached.contains(part), "{attached}");
+        }
         assert!(!attached.contains("no VBUS"), "{attached}");
-
-        let unreadable = describe_port(&mut Registers {
-            status: 0,
-            typec_state: None,
-        });
-        assert!(unreadable.contains("unreadable"), "{unreadable}");
     }
 }

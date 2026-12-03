@@ -18,20 +18,15 @@
  */
 
 use crate::cd321x::BusDevice;
-use crate::partner::{Attach, ReplugPort, has_typec_partner, plug_present};
 use crate::{Error, Result};
 use log::{debug, error};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
 
 pub(crate) const TIPD_DEBUGFS_ROOT: &str = "/sys/kernel/debug/usb/tipd";
 const MAX_BLOCK: usize = 64;
-/* Same budget the register-level path gives a busy CMD1 */
-const CMD_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct KernelBusDevice {
     name: String,
@@ -101,53 +96,18 @@ fn sysfs_device_in(sys_bus: &Path, name: &str) -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
-/// A port the kernel can replug.  Only the selected HPM's own nodes are used.
-pub(crate) struct KernelReplugPort {
-    node: PathBuf,
-    device: PathBuf,
-    bus: Option<Box<dyn BusDevice>>,
-}
-
-impl KernelReplugPort {
-    /// `device` is the HPM's sysfs device, `bus` its registers.  `None` if the kernel has no
-    /// replug node for it.
-    pub(crate) fn open(device: &Path, bus: Option<Box<dyn BusDevice>>) -> Option<Self> {
-        Self::open_in(Path::new(TIPD_DEBUGFS_ROOT), device, bus)
-    }
-
-    fn open_in(root: &Path, device: &Path, bus: Option<Box<dyn BusDevice>>) -> Option<Self> {
-        let node = root.join(device.file_name()?).join("replug");
-        node.exists().then(|| Self {
-            node,
-            device: device.to_path_buf(),
-            bus,
-        })
-    }
-}
-
-impl ReplugPort for KernelReplugPort {
-    fn replug(&mut self, seconds: u8) -> std::io::Result<()> {
-        OpenOptions::new()
-            .write(true)
-            .open(&self.node)?
-            .write_all(seconds.to_string().as_bytes())
-    }
-
-    fn attach(&mut self) -> Attach {
-        if has_typec_partner(&self.device) {
-            return Attach::Partner;
-        }
-        let plug = self.bus.as_mut().and_then(|bus| plug_present(&mut **bus));
-        if plug == Some(true) {
-            Attach::Plug
-        } else {
-            Attach::None
-        }
-    }
+/// Have the kernel replug the port of `name`, and no other.
+pub(crate) fn replug_in(root: &Path, name: &str, seconds: u8) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(root.join(name).join("replug"))?
+        .write_all(seconds.to_string().as_bytes())
 }
 
 fn map_errno(err: std::io::Error) -> Error {
     match err.raw_os_error() {
+        /* CMD1 still busy, e.g. the controller finishing its own VDM traffic */
+        Some(libc_errno::EBUSY) => Error::ControllerBusy,
         Some(libc_errno::ETIMEDOUT) => Error::ControllerTimeout,
         Some(libc_errno::EINVAL) | Some(libc_errno::EPERM) => Error::TypecController,
         Some(libc_errno::EOPNOTSUPP) => Error::FeatureMissing,
@@ -190,35 +150,20 @@ impl KernelBusDevice {
             return Err(Error::InvalidArgument);
         }
         let request = [cmd.as_slice(), data].concat();
-        let start = Instant::now();
-        loop {
-            /* One write() is one command: the driver rejects partial requests. */
-            match self.command.write(&request) {
-                Ok(n) if n == request.len() => break,
-                Ok(n) => {
-                    error!("Short write of {n}/{} bytes to tipd command", request.len());
-                    return Err(Error::Io(ErrorKind::WriteZero.into()));
-                }
-                Err(err) if err.raw_os_error() == Some(libc_errno::EBUSY) => {
-                    /* CMD1 still busy, e.g. the controller finishing its own VDM traffic */
-                    if start.elapsed() > CMD_IDLE_TIMEOUT {
-                        debug!(
-                            "{}: CMD1 stayed busy, {} was not sent",
-                            self.name,
-                            String::from_utf8_lossy(cmd)
-                        );
-                        return Err(Error::ControllerBusy);
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    debug!(
-                        "{}: {} failed: {err}",
-                        self.name,
-                        String::from_utf8_lossy(cmd)
-                    );
-                    return Err(map_errno(err));
-                }
+        /* One write() is one command: the driver rejects partial requests. */
+        match self.command.write(&request) {
+            Ok(n) if n == request.len() => {}
+            Ok(n) => {
+                error!("Short write of {n}/{} bytes to tipd command", request.len());
+                return Err(Error::Io(ErrorKind::WriteZero.into()));
+            }
+            Err(err) => {
+                debug!(
+                    "{}: {} failed: {err}",
+                    self.name,
+                    String::from_utf8_lossy(cmd)
+                );
+                return Err(map_errno(err));
             }
         }
 
@@ -238,8 +183,7 @@ impl KernelBusDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::partner::{partner_product, replug_until_attached};
-    use crate::scratch;
+    use crate::testing::scratch;
 
     #[test]
     fn lists_only_directories_with_a_command_file() {
@@ -320,105 +264,11 @@ mod tests {
     #[test]
     fn maps_the_errors_of_the_command_node() {
         let errno = |errno| map_errno(std::io::Error::from_raw_os_error(errno));
-        assert!(matches!(
-            errno(libc_errno::ETIMEDOUT),
-            Error::ControllerTimeout
-        ));
-        assert!(matches!(errno(libc_errno::EPERM), Error::TypecController));
-        assert!(matches!(
-            errno(libc_errno::EOPNOTSUPP),
-            Error::FeatureMissing
-        ));
-    }
-
-    /// A port like the stuck one: the Nth write to its replug node attaches the partner.
-    struct StuckPort {
-        port: KernelReplugPort,
-        writes: Vec<String>,
-        attach_on: usize,
-    }
-
-    impl ReplugPort for StuckPort {
-        fn replug(&mut self, seconds: u8) -> std::io::Result<()> {
-            self.port.replug(seconds)
-        }
-
-        fn attach(&mut self) -> Attach {
-            self.port.attach()
-        }
-
-        fn sleep(&mut self, _time: Duration) {
-            /* Take what was written, as the driver does */
-            let written = fs::read_to_string(&self.port.node).unwrap();
-            if written.is_empty() {
-                return;
-            }
-            fs::write(&self.port.node, b"").unwrap();
-            self.writes.push(written);
-            if self.writes.len() == self.attach_on {
-                let identity = self.port.device.join("typec/port3/port3-partner/identity");
-                fs::create_dir_all(&identity).unwrap();
-                fs::write(identity.join("product"), "0x73122087\n").unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn replugs_only_the_selected_hpm_until_its_partner_is_back() {
-        let root = scratch("replug");
-        let debugfs = root.join("tipd");
-        for name in ["2-0c", "0-0a"] {
-            let dir = debugfs.join(name);
-            fs::create_dir_all(&dir).unwrap();
-            fs::create_dir_all(root.join(name).join("typec/port3")).unwrap();
-            for node in ["command", "regs", "replug"] {
-                fs::write(dir.join(node), b"").unwrap();
-            }
-        }
-        /* The other port has a partner and a plug; neither counts for this one */
-        fs::create_dir_all(root.join("0-0a/typec/port3/port3-partner")).unwrap();
-        fs::write(debugfs.join("0-0a/regs"), [0xff; 0x70]).unwrap();
-        fs::write(debugfs.join("2-0c/regs"), [0; 0x70]).unwrap();
-
-        let device = root.join("2-0c");
-        let bus = KernelBusDevice::open_in(&debugfs, "2-0c").unwrap();
-        let port = KernelReplugPort::open_in(&debugfs, &device, Some(Box::new(bus))).unwrap();
-        let mut port = StuckPort {
-            port,
-            writes: Vec::new(),
-            attach_on: 7,
-        };
-        assert_eq!(replug_until_attached("2-0c", &mut port), Some(7));
-        assert_eq!(port.writes, ["1", "2", "3", "1", "2", "3", "1"]);
-        assert_eq!(partner_product(&device), Some(0x73122087));
-        assert_eq!(fs::read(debugfs.join("0-0a/replug")).unwrap(), b"");
-        assert_eq!(fs::read(debugfs.join("2-0c/command")).unwrap(), b"");
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn sees_the_plug_bit_and_needs_the_replug_node() {
-        let root = scratch("plug");
-        let dir = root.join("2-0c");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("command"), b"").unwrap();
-        let mut regs = [0u8; 0x70];
-        regs[0x1a] = 1;
-        fs::write(dir.join("regs"), regs).unwrap();
-        let device = root.join("sys/2-0c");
-
-        assert!(KernelReplugPort::open_in(&root, &device, None).is_none());
-        fs::write(dir.join("replug"), b"").unwrap();
-        let bus = KernelBusDevice::open_in(&root, "2-0c").unwrap();
-        let mut port = KernelReplugPort::open_in(&root, &device, Some(Box::new(bus))).unwrap();
-        assert_eq!(port.attach(), Attach::Plug);
-
-        fs::write(dir.join("regs"), [0u8; 0x70]).unwrap();
-        assert_eq!(port.attach(), Attach::None);
-        port.bus = None;
-        assert_eq!(port.attach(), Attach::None);
-
-        fs::remove_dir_all(root).unwrap();
+        assert!(matches!(errno(16), Error::ControllerBusy));
+        assert!(matches!(errno(110), Error::ControllerTimeout));
+        assert!(matches!(errno(1), Error::TypecController));
+        assert!(matches!(errno(22), Error::TypecController));
+        assert!(matches!(errno(95), Error::FeatureMissing));
+        assert!(matches!(errno(5), Error::Io(_)));
     }
 }
