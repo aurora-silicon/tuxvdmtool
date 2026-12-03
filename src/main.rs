@@ -8,9 +8,15 @@ pub mod cd321x;
 pub mod i2c;
 #[cfg(target_os = "linux")]
 pub mod kernel;
+pub mod partner;
 #[cfg(target_os = "linux")]
 pub mod sysfs;
 
+#[cfg(target_os = "linux")]
+use crate::partner::{
+    describe_port, has_typec_partner, partner_generation, replug_until_attached, require_product,
+    wait_for_product,
+};
 #[cfg(target_os = "linux")]
 use crate::sysfs::{
     connector_label, get_dev_from_typec_port, get_i2c_dev_from_typec_port, get_i2c_sysfs_device,
@@ -33,14 +39,65 @@ enum Error {
     TypecController,
     InvalidArgument,
     ReconnectTimeout,
+    /// CMD1 never became idle: the command was not submitted.
+    ControllerBusy,
+    /// The command was submitted and did not complete.
     ControllerTimeout,
     VdmReplyTimeout,
     VdmRejected,
     DebugUsbEnumerationTimeout,
+    /// Nothing attached on the selected port; no command was sent.
+    PartnerMissing,
+    /// The partner is not the --expect-product one (`found: None`: cannot be told).
+    WrongPartner {
+        expected: u32,
+        found: Option<u32>,
+    },
     I2C,
     Io(std::io::Error),
     Utf8(std::str::Utf8Error),
     Parse(std::num::ParseIntError),
+}
+
+impl Error {
+    /// 1 is any other failure and 2 a usage error (clap).
+    fn exit_code(&self) -> u8 {
+        match self {
+            Error::PartnerMissing => 3,
+            Error::WrongPartner { .. } => 4,
+            Error::ControllerTimeout => 5,
+            Error::ControllerBusy => 6,
+            _ => 1,
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::ControllerBusy => {
+                write!(
+                    f,
+                    "ControllerBusy: CMD1 stayed busy, the command was not sent"
+                )
+            }
+            Error::ControllerTimeout => write!(
+                f,
+                "ControllerTimeout: the controller took the command but did not complete it"
+            ),
+            Error::PartnerMissing => {
+                write!(f, "PartnerMissing: nothing attached on the selected port")
+            }
+            Error::WrongPartner { expected, found } => {
+                write!(f, "WrongPartner: refusing to send, expected product ")?;
+                match found {
+                    Some(found) => write!(f, "{expected:#010x}, found {found:#010x}"),
+                    None => write!(f, "{expected:#010x}, but no partner identity is readable"),
+                }
+            }
+            err => write!(f, "{err:?}"),
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -98,6 +155,109 @@ fn recover(target: &Target, recovery: fn(&std::path::Path) -> Result<()>) -> Res
         Some(device) if target.may_reprobe() => recovery(&device),
         _ => Ok(()),
     }
+}
+
+/// Get a missing partner back on the selected HPM: rebind its driver, then replug its port
+/// for as long as the kernel can do that.
+#[cfg(target_os = "linux")]
+fn recover_partner(target: &Target) -> Result<()> {
+    let Some(device) = target.sysfs_device() else {
+        return Ok(());
+    };
+    if !device.exists() || has_typec_partner(&device) {
+        return Ok(());
+    }
+    let name = device
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+
+    let mut attached = false;
+    if target.may_reprobe() {
+        recover_missing_partner(&device)?;
+        attached = has_typec_partner(&device);
+        // The replug node is looked up only now: the rebind made the debugfs nodes anew.
+        if !attached
+            && let Some(mut port) = kernel::KernelReplugPort::open(&device, target.open().ok())
+        {
+            if replug_until_attached(&name, &mut port).is_none() {
+                explain_missing_partner(target, &name);
+                return Err(Error::PartnerMissing);
+            }
+            attached = true;
+        }
+    }
+    if !attached {
+        explain_missing_partner(target, &name);
+        return Ok(());
+    }
+    // Another machine may have attached than the one that went missing.
+    match wait_for_product(&device) {
+        Some(product) => info!("{name}: attached to Type-C partner product {product:#010x}"),
+        None => warn!("{name}: attached, but the partner's identity is not readable"),
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn explain_missing_partner(target: &Target, name: &str) {
+    match target.open() {
+        Ok(mut bus) => warn!("{name}: no Type-C partner; {}", describe_port(&mut *bus)),
+        Err(err) => warn!("{name}: no Type-C partner, and its registers cannot be read: {err}"),
+    }
+}
+
+/// With --expect-product, refuse any partner but that one.  Called right before a session
+/// with the controller starts, so nothing is sent to a wrong machine.
+fn check_partner(target: &Target, expected: Option<u32>, reset_controller: bool) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let Some(device) = target.sysfs_device() else {
+            return Err(Error::WrongPartner {
+                expected,
+                found: None,
+            });
+        };
+        // A reset of the local controller sends nothing to a partner that is not there.
+        if reset_controller && !has_typec_partner(&device) {
+            warn!("No Type-C partner to compare with --expect-product; resetting the controller");
+            return Ok(());
+        }
+        require_product(&device, expected)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, reset_controller);
+        Err(Error::WrongPartner {
+            expected,
+            found: None,
+        })
+    }
+}
+
+/// Start a session with the controller on the selected port, if its partner may be used.
+fn open_session(
+    target: &Target,
+    code: &str,
+    expected: Option<u32>,
+    reset_controller: bool,
+) -> Result<cd321x::Device> {
+    check_partner(target, expected, reset_controller)?;
+    let bus_dev = target.open()?;
+    if reset_controller {
+        return Ok(cd321x::Device::new_for_reset(bus_dev, code.to_string()));
+    }
+    #[allow(unused_mut)]
+    let mut device = cd321x::Device::new(bus_dev, code.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Some(hpm) = target.sysfs_device() {
+        device.watch_partner(Box::new(move || partner_generation(&hpm)));
+    }
+    Ok(device)
 }
 
 /// Pick the kernel tipd interface when the controller is not reachable as an i2c CD321x.
@@ -162,14 +322,10 @@ fn execute_command(
     matches: &clap::ArgMatches,
     target: &Target,
     code: &str,
+    expected: Option<u32>,
     reset_controller: bool,
 ) -> Result<()> {
-    let bus_dev = target.open()?;
-    let mut device = if reset_controller {
-        cd321x::Device::new_for_reset(bus_dev, code.to_string())
-    } else {
-        cd321x::Device::new(bus_dev, code.to_string())?
-    };
+    let mut device = open_session(target, code, expected, reset_controller)?;
 
     match matches.subcommand() {
         Some(("dfu", _)) => {
@@ -207,10 +363,8 @@ fn execute_command(
     Ok(())
 }
 
-fn execute_debugusb(target: &Target, code: &str) -> Result<()> {
-    let bus_dev = target.open()?;
-    let mut device = cd321x::Device::new(bus_dev, code.to_string())?;
-    device.debugusb()
+fn execute_debugusb(target: &Target, code: &str, expected: Option<u32>) -> Result<()> {
+    open_session(target, code, expected, false)?.debugusb()
 }
 
 fn is_debugusb_command(matches: &clap::ArgMatches) -> bool {
@@ -240,6 +394,10 @@ fn vdmtool() -> Result<()> {
                 .default_value("0x38"),
         )
         .arg(clap::arg!(-c --connector [CONNECTOR] "(Partial) connector label of the USB-C controller device."))
+        .arg(
+            clap::arg!(--"expect-product" <HEX> "Refuse any Type-C partner but the one with this product VDO (e.g. 0x74223068).")
+                .required(false),
+        )
         .subcommand(
             clap::Command::new("reboot")
                 .about("reboot the target")
@@ -270,6 +428,15 @@ fn vdmtool() -> Result<()> {
         .subcommand(clap::Command::new("nop").about("Do nothing"))
         .arg_required_else_help(true)
         .get_matches();
+
+    let expected = matches
+        .get_one::<String>("expect-product")
+        .map(|product| {
+            partner::parse_product(product).inspect_err(|_| {
+                error!("--expect-product takes a product VDO in hex, not \"{product}\"")
+            })
+        })
+        .transpose()?;
 
     let compat: Vec<u8> = fs::read("/proc/device-tree/compatible").map_err(Error::Io)?;
     let compat = std::str::from_utf8(&compat[0..10]).map_err(Error::Utf8)?;
@@ -329,20 +496,20 @@ fn vdmtool() -> Result<()> {
     let reboot_debugusb = is_reboot_debugusb_command(&matches);
     #[cfg(target_os = "linux")]
     if !reset_controller && !nop {
-        recover(&target, recover_missing_partner)?;
+        recover_partner(&target)?;
     }
 
-    let mut result = execute_command(&matches, &target, &code, reset_controller);
+    let mut result = execute_command(&matches, &target, &code, expected, reset_controller);
     if matches!(&result, Err(Error::VdmReplyTimeout)) && !reset_controller && !nop {
         #[cfg(target_os = "linux")]
         {
             recover(&target, recover_vdm_timeout)?;
             result = if reboot_debugusb {
                 warn!("The target reboot was already attempted; retrying only the DebugUSB arm");
-                execute_debugusb(&target, &code)
+                execute_debugusb(&target, &code, expected)
             } else {
                 warn!("Retrying command once after HPM recovery");
-                execute_command(&matches, &target, &code, false)
+                execute_command(&matches, &target, &code, expected, false)
             };
         }
     }
@@ -359,7 +526,7 @@ fn vdmtool() -> Result<()> {
         warn!("DebugUSB VDM was acknowledged, but no USB device enumerated");
         recover(&target, recover_debugusb_enumeration)?;
         warn!("Retrying only the DebugUSB arm after exact-port recovery");
-        execute_debugusb(&target, &code)?;
+        execute_debugusb(&target, &code, expected)?;
 
         if let Some(device) = wait_for_debugusb(&hpm)? {
             info!("DebugUSB enumerated at {} after recovery", device.display());
@@ -379,8 +546,58 @@ fn main() -> ExitCode {
     match vdmtool() {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
-            error!("vdmtool: {:?}", e);
-            ExitCode::FAILURE
+            error!("vdmtool: {e}");
+            ExitCode::from(e.exit_code())
         }
+    }
+}
+
+#[cfg(test)]
+fn scratch(tag: &str) -> std::path::PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("tuxvdmtool-{tag}-{nonce}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_failures_have_their_own_exit_codes() {
+        let wrong = Error::WrongPartner {
+            expected: 0x74223068,
+            found: Some(0x73122087),
+        };
+        assert_eq!(Error::VdmReplyTimeout.exit_code(), 1);
+        assert_eq!(Error::PartnerMissing.exit_code(), 3);
+        assert_eq!(wrong.exit_code(), 4);
+        assert_eq!(Error::ControllerTimeout.exit_code(), 5);
+        assert_eq!(Error::ControllerBusy.exit_code(), 6);
+        assert_eq!(
+            wrong.to_string(),
+            "WrongPartner: refusing to send, expected product 0x74223068, found 0x73122087"
+        );
+        assert!(Error::ControllerBusy.to_string().contains("not sent"));
+        assert_eq!(Error::VdmRejected.to_string(), "VdmRejected");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checks_the_partner_before_opening_the_controller() {
+        let target = Target::Kernel {
+            name: "no-such-hpm".to_string(),
+        };
+        let open = |expected| open_session(&target, "J714", expected, false).err();
+        assert!(matches!(
+            open(Some(0x74223068)),
+            Some(Error::WrongPartner {
+                expected: 0x74223068,
+                found: None
+            })
+        ));
+        assert!(matches!(open(None), Some(Error::Io(_))));
     }
 }

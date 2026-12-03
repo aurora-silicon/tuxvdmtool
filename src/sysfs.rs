@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::partner::has_typec_partner;
 use crate::{Error, Result};
 
 const DEBUGUSB_WAIT: Duration = Duration::from_secs(8);
@@ -220,24 +221,6 @@ pub(crate) fn get_i2c_sysfs_device(bus: &str, addr: u16) -> Option<PathBuf> {
     Some(PathBuf::from(format!(
         "/sys/bus/i2c/devices/{bus}-{addr:04x}"
     )))
-}
-
-fn has_typec_partner(device: &Path) -> bool {
-    let Ok(ports) = fs::read_dir(device.join("typec")) else {
-        return false;
-    };
-
-    ports.filter_map(|entry| entry.ok()).any(|port| {
-        let Ok(children) = fs::read_dir(port.path()) else {
-            return false;
-        };
-        children.filter_map(|entry| entry.ok()).any(|child| {
-            child
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with("-partner"))
-        })
-    })
 }
 
 /// Kernel drivers for the HPMs this tool talks to: tps6598x (i2c CD321x) and
