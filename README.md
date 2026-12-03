@@ -39,7 +39,8 @@ exists on i2c and exactly one controller offers the interface; tuxvdmtool never 
 `/dev/i2c-0` there. A controller that is already in DBMa mode (for example because the boot loader
 keeps Apple Debug USB armed on it) is used as it is and left in DBMa. `reset-controller` sends `Gaid`
 through the `command` node, which takes a kernel that has `Gaid` in its command list; on other kernels
-it fails with a message and resets nothing.
+it fails with a message and resets nothing. The kernel refuses it (exit 43, nothing reset) for a controller
+in DBMa and while a command or a replug runs; otherwise it waits for the firmware and sets the port up again.
 
 ```
 USAGE:

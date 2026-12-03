@@ -311,6 +311,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_is_one_command_on_the_checked_port() {
+        // No unlock before it, no teardown after it
+        let fake = Fake::new(MINI);
+        go(&fake, ResetController, ONLY_MINI).unwrap();
+        assert_eq!(fake.world().log, ["Gaid"]);
+
+        // Another machine came before it was sent
+        let fake = Fake::new(MINI);
+        swap(&mut fake.world());
+        let result = go(&fake, ResetController, ONLY_MINI);
+        assert!(matches!(result, Err(Error::WrongPartner { .. })));
+        assert!(fake.world().log.is_empty());
+
+        // A kernel that refuses it (DBMa, a command or a replug in progress) reset nothing.
+        let fake = Fake::new(MINI);
+        fake.world().gaid = Some(Error::ControllerBusy);
+        let result = go(&fake, ResetController, ONLY_MINI);
+        assert!(matches!(result, Err(Error::ControllerBusy)));
+    }
+
+    #[test]
     fn waits_for_the_expected_partner_and_sends() {
         let fake = missing();
         fake.world().cmd1 = *b"!CMD";
