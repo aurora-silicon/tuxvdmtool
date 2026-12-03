@@ -160,6 +160,14 @@ impl<'a> Device<'a> {
         plug_present(&mut *self.bus_dev)
     }
 
+    /// The plug bit, if this session's mode is still on.  A replug that somebody else asked
+    /// for takes the controller to its own DISC mode, and the plug away as well.
+    fn plug_in_dbma(&mut self) -> Option<bool> {
+        let plug = self.plug();
+        let dbma = matches!(self.get_mode(), Ok(TpsMode::Dbma));
+        plug.filter(|&plug| plug || dbma)
+    }
+
     /// Run a command, and wait for CMD1 to become idle first.  During a reconnect the PD
     /// controller can still be finishing its own VDM traffic; treating that normal transient
     /// as a hard error loses the early boot window.
@@ -296,7 +304,7 @@ impl<'a> Device<'a> {
 
         let start = Instant::now();
         loop {
-            watch.sample(self.plug());
+            watch.sample(self.plug_in_dbma());
             self.bus_dev.read_block(TPS_REG_VDM_RX_STATUS, &mut reply)?;
             if reply[0] != rx_status {
                 break;
@@ -356,7 +364,7 @@ impl<'a> Device<'a> {
         let start = Instant::now();
         while !watch.gone && start.elapsed() < DEPARTURE_WAIT {
             thread::sleep(Duration::from_millis(10));
-            watch.sample(self.plug());
+            watch.sample(self.plug_in_dbma());
         }
         let plug = if watch.gone {
             "its plug went away"
@@ -676,6 +684,18 @@ mod tests {
             });
             unconfirmed(session(&fake, true), "not seen to go away");
         }
+    }
+
+    #[test]
+    fn a_replug_by_somebody_else_is_no_proof() {
+        let fake = Fake::new(MINI);
+        fake.world().replies.push_back(Reply::Silent);
+        fake.after("VDM reboot", |world| {
+            world.plug_reads.push_back(true);
+            world.plug = false;
+            world.mode = *b"DISC";
+        });
+        unconfirmed(session(&fake, true), "not seen to go away");
     }
 
     #[test]

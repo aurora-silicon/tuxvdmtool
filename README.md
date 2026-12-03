@@ -124,7 +124,8 @@ again, so that second arm needs a longer deadline (30) after a reboot.
 
 A target that resets at once does not answer the reboot VDM. That is a success only if the plug was
 there before LOCK, before the VDM and after the controller had sent it, and then goes away within
-three seconds, in a run that has not rebound or replugged the port. Everything weaker (the plug stays,
+three seconds with the controller still in DBMa, in a run that has not rebound or replugged the port.
+Everything weaker (the plug stays,
 the controller did not complete the command, ...) is `Unconfirmed`: check whether the target has
 booted anew. A reboot is never sent twice. `reboot serial` and `reboot debugusb` go on with their
 second part, and still end as `Unconfirmed`.
