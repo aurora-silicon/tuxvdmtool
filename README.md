@@ -50,10 +50,12 @@ OPTIONS:
                                     0x38]
     -b, --bus [<BUS>...]            i2c bus of the USB-C controller device. [default: /dev/i2c-0]
     -c, --connector [<CONNECTOR>...]    (Partial) connector label of the USB-C controller device.
-        --expect-product <HEX>    Refuse any Type-C partner but the one with this product VDO (e.g.
-                                    0x74223068).
+        --deadline <SECONDS>      Send nothing later than this after the start. [default: 12]
+        --expect-product <HEX>    Send only to the partner with this product VDO (e.g. 0x74223068).
     -h, --help                    Print help information
     -V, --version                 Print version information
+        --wait <SECONDS>          With --expect-product: if the partner is missing, rebind and replug
+                                    the port for up to this long.
 
 SUBCOMMANDS:
     debugusb         enter Debug USB mode on the target
@@ -75,52 +77,72 @@ For typical development, the command you want to use is `tuxvdmtool reboot seria
 ### Reaching the right machine
 
 i2c bus numbers, device names and the machines behind the ports change between boots and when a
-cable moves, and a VDM sent to the wrong port reboots another machine. Address the port by its label,
-and name the machine you expect there:
+cable moves, and a VDM sent to the wrong port reboots another machine. Address the port by its exact
+label, and name the machine you expect there:
 
 ```
 tuxvdmtool -c "USB-C Right" --expect-product 0x73122087 reboot
 ```
 
 `--expect-product` takes the partner's product VDO, as
-`/sys/class/typec/port*-partner/identity/product` shows it. It is compared right before every session
-with the controller, also before a retry. With another partner, or one whose identity cannot be read,
-tuxvdmtool sends nothing and exits with code 4. `-c` selects one controller, and everything below
+`/sys/class/typec/port*-partner/identity/product` shows it. Before LOCK and right before every single
+VDM (the second one of `reboot serial`, resends and retries included), the plug has to be present and
+the product in the controller's identity register (0x48) has to be the expected one. Linux's own,
+cached identity must not contradict it. Where the controller does not have that register, only the
+cached identity is compared, and the output says so. `-c` selects one controller, and everything below
 works on that one only.
 
-### A partner that is missing
+### A missing partner, and time limits
 
-If Linux has no Type-C partner on the selected port, tuxvdmtool gets it back before it sends anything:
+If nothing is attached to the port, a command that sends a VDM is refused at once (code 40), and the
+Type-C state register (0x69) is printed with its meaning. With `--expect-product`, tuxvdmtool can get
+the partner back first, for a time you give:
 
-1. It rebinds the driver of the selected controller, which rereads a live contract Linux has missed.
-2. If there is still no partner and the kernel has `/sys/kernel/debug/usb/tipd/<device>/replug`, it
-   replugs that port (disconnected for 1, 2, 3, 1, ... seconds) until a partner or a plug shows up,
-   for up to 40 tries, about three minutes in all.
+```
+tuxvdmtool -c "USB-C Right" --expect-product 0x73122087 --wait 120 --deadline 140 reboot
+```
 
-The second step is for a hung machine that holds its CC pins as a 3 A source with VBUS off: the port
+For up to `--wait` seconds it
+
+1. takes the controller out of a DBMa mode an earlier run left it in (the kernel refuses that for a
+   mode somebody else holds; nothing is rebound or replugged then),
+2. rebinds the driver of the selected controller, which rereads a live contract Linux has missed,
+3. replugs that port through `/sys/kernel/debug/usb/tipd/<device>/replug`, where the kernel has it
+   (disconnected for 1, 2, 3, 1, ... seconds, at most 40 tries), until a partner with an identity has
+   been attached for a second with the controller at rest, so no replug is running any more.
+
+The third step is for a hung machine that holds its CC pins as a 3 A source with VBUS off: the port
 stays in AttachWait.SNK, and neither a rebind nor a controller reset changes that. Each replug runs
-the role toggling again until this side wins the source role. After an attach the partner's identity
-is read again (and checked with `--expect-product`). If no partner attaches, tuxvdmtool prints the
-Type-C state register (0x69) with its meaning, sends nothing and exits with code 3. A controller in
-DBMa mode is neither rebound nor replugged.
+the role toggling again until this side wins the source role.
+
+Nothing is sent later than `--deadline` seconds after the start (12 by default, longer than `--wait`),
+checked right before every VDM. Keep it below the timeout of whatever calls tuxvdmtool: a caller that
+has given up must not get a late VDM. `debugusb` waits 8 seconds for the device before it arms it
+again, so that second arm needs a longer deadline (30) after a reboot.
 
 ### Reboots without an answer
 
-A target that resets at once does not answer the reboot VDM. If the VDM times out (or the controller
-stays busy) and the partner that was attached goes away within three seconds or comes back as a fresh
-attach, `reboot` says so in one line and succeeds. A partner that stays attached as it was means the reboot failed.
+A target that resets at once does not answer the reboot VDM. That is a success only if the plug was
+there before LOCK, before the VDM and after the controller had sent it, and then goes away within
+three seconds, in a run that has not rebound or replugged the port. Everything weaker (the plug stays,
+the controller did not complete the command, ...) is `Unconfirmed`: check whether the target has
+booted anew. A reboot is never sent twice. `reboot serial` and `reboot debugusb` go on with their
+second part, and still end as `Unconfirmed`.
 
 ### Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | success |
-| 1 | any other failure |
+| 1 | any other failure, such as a VDM the target or the controller rejected |
 | 2 | usage error |
-| 3 | `PartnerMissing`: nothing attached on the selected port, nothing sent |
-| 4 | `WrongPartner`: refused by `--expect-product` |
-| 5 | `ControllerTimeout`: the controller took a command and did not complete it |
-| 6 | `ControllerBusy`: the controller stayed busy, the command was not sent |
+| 40 | `PartnerMissing`: nothing is attached. Nothing was sent |
+| 41 | `WrongPartner`: not the `--expect-product` one, or it cannot be told. Nothing was sent |
+| 42 | `DeadlinePassed`: too late. Nothing was sent |
+| 43 | `ControllerBusy`: the controller stayed busy. Nothing was sent |
+| 44 | `ControllerTimeout`: the controller did not complete a command of its own. Nothing was sent |
+| 45 | `Unconfirmed`: a VDM was sent and its result is not known; the message says why |
+| 46 | `StuckInDbma`: the controller could not be taken out of DBMa; the message says what the command came to. A VDM may have been sent |
 
 ### DebugUSB
 
