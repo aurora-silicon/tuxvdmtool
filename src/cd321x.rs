@@ -355,11 +355,14 @@ impl Device {
         /*
          * Gaid resets the HPM itself.  Submit it directly in APP mode without
          * polling or running the normal Drop teardown: the I2C endpoint is
-         * intentionally unavailable while firmware restarts.
+         * intentionally unavailable while firmware restarts.  The kernel tipd
+         * driver runs it itself, waits for the firmware and sets the port up.
          */
-        self.bus_dev.write_block(TPS_REG_CMD1, b"Gaid")?;
         self.skip_shutdown = true;
-        Ok(())
+        match self.bus_dev.exec_cmd(b"Gaid", &[]) {
+            Some(result) => result,
+            None => self.bus_dev.write_block(TPS_REG_CMD1, b"Gaid"),
+        }
     }
 }
 
@@ -468,6 +471,45 @@ mod tests {
         let (mode, log) = session(b"DBMa");
         assert!(log.borrow().is_empty());
         assert_eq!(&*mode.borrow(), b"DBMa");
+    }
+
+    #[test]
+    fn reset_is_one_command_where_the_kernel_runs_commands() {
+        let (bus, mode, log, _) = mock_bus(b"APP ");
+        let mut device = Device::new_for_reset(Box::new(bus), "J516".to_string());
+        device.reset_controller_nowait().unwrap();
+        drop(device);
+        /* No unlock before it, no teardown after it */
+        assert_eq!(*log.borrow(), vec![("Gaid".to_string(), vec![])]);
+        assert_eq!(&*mode.borrow(), b"APP ");
+    }
+
+    /// Raw register access, as i2c: no command transport.
+    struct RawBus {
+        writes: Rc<RefCell<Vec<(u8, Vec<u8>)>>>,
+    }
+
+    impl BusDevice for RawBus {
+        fn write_block(&mut self, reg: u8, data: &[u8]) -> Result<()> {
+            self.writes.borrow_mut().push((reg, data.to_vec()));
+            Ok(())
+        }
+
+        fn read_block(&mut self, _reg: u8, _buf: &mut [u8]) -> Result<()> {
+            Err(Error::I2C)
+        }
+    }
+
+    #[test]
+    fn reset_is_one_register_write_elsewhere() {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let bus = RawBus {
+            writes: writes.clone(),
+        };
+        let mut device = Device::new_for_reset(Box::new(bus), "J414".to_string());
+        device.reset_controller_nowait().unwrap();
+        drop(device);
+        assert_eq!(*writes.borrow(), vec![(TPS_REG_CMD1, b"Gaid".to_vec())]);
     }
 
     #[test]

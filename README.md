@@ -37,8 +37,8 @@ which needs a kernel with that interface. `--connector` selects it when the conn
 not an i2c device. Without `--connector`, `--bus` or `--address`, it is used automatically if no CD321x
 exists on i2c and exactly one controller offers the interface; tuxvdmtool never falls back to
 `/dev/i2c-0` there. A controller that is already in DBMa mode (for example because the boot loader
-keeps Apple Debug USB armed on it) is used as it is and left in DBMa. `reset-controller` needs raw
-register writes and is not available through the kernel interface.
+keeps Apple Debug USB armed on it) is used as it is and left in DBMa. `reset-controller` needs a kernel
+whose tipd interface accepts `Gaid`; it is refused for a controller in DBMa.
 
 ```
 USAGE:

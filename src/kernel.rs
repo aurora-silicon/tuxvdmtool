@@ -10,7 +10,7 @@
  * of racing it on the bus.
  *
  *   command  write: 4CC + DATA1 bytes, executed whole by the driver
- *            (LOCK, DBMa, VDMs, DVEn, DISC only); read: resulting DATA1
+ *            (LOCK, DBMa, VDMs, DVEn, DISC and Gaid only); read: resulting DATA1
  *   regs     pread() with the register as offset, at most 64 bytes
  */
 
