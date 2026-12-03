@@ -376,6 +376,8 @@ mod tests {
         fn sleep(&mut self, time: Duration) {
             self.since += time;
             self.slept += time;
+            let late = self.limit + Duration::from_secs(60);
+            assert!(self.slept < late, "waits on after the time is over");
         }
     }
 
@@ -440,6 +442,12 @@ mod tests {
         time.limit = Duration::from_secs(30);
         assert_eq!(replug_until_attached("2-0c", &mut time), None);
         assert!(time.slept < Duration::from_secs(37), "{:?}", time.slept);
+
+        // A controller that is never at rest
+        let mut busy = port(&[(0, 0, true, false)]);
+        busy.limit = Duration::from_secs(30);
+        assert_eq!(replug_until_attached("2-0c", &mut busy), None);
+        assert!(busy.replugs.is_empty());
 
         // A port that flickers for good
         let flicker: Vec<_> = (0..4000).map(|i| (0, i * 100, i % 2 == 0, true)).collect();
