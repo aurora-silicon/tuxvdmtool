@@ -51,12 +51,12 @@ impl Command {
         !matches!(self, Nop | Disconnect | ResetController)
     }
 
-    /// What may be sent once more when a VDM had no reply: never the reboot.
+    /// What may be sent once more when a VDM had no reply: never one that resets the target.
     fn retry(self) -> Option<Command> {
         match self {
             RebootSerial => Some(Serial),
             RebootDebugUsb => Some(DebugUsb),
-            Serial | DebugUsb | Dfu => Some(self),
+            Serial | DebugUsb => Some(self),
             _ => None,
         }
     }
@@ -313,6 +313,7 @@ mod tests {
     #[test]
     fn waits_for_the_expected_partner_and_sends() {
         let fake = missing();
+        fake.world().cmd1 = *b"!CMD";
         fake.after("replug", attach(MINI));
         go(&fake, Reboot, WAIT).unwrap();
         let log = fake.world().log.clone();
@@ -439,7 +440,7 @@ mod tests {
 
     #[test]
     fn the_retry_goes_to_the_same_partner_only() {
-        for (command, vdm) in [(Serial, "serial"), (DebugUsb, "debugusb"), (Dfu, "dfu")] {
+        for (command, vdm) in [(Serial, "serial"), (DebugUsb, "debugusb")] {
             let fake = Fake::new(MINI);
             fake.world().replies.push_back(Reply::Silent);
             go(&fake, command, ANYONE).unwrap();
@@ -588,6 +589,7 @@ mod tests {
         let fake = Fake::new(MINI);
         fake.world().replies = vec![Reply::Silent; 2].into();
         assert!(matches!(go(&fake, Dfu, ANYONE), Err(Error::Unconfirmed(_))));
+        assert_eq!(fake.world().vdms(), ["dfu"]);
 
         // A definite answer stays one
         let fake = Fake::new(MINI);

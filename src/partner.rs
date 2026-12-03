@@ -59,6 +59,8 @@ pub(crate) struct Guard<'a> {
     pub(crate) sent: Cell<bool>,
     /// This run has rebound or replugged the port, so a detach proves nothing.
     pub(crate) disturbed: Cell<bool>,
+    /// The controller's identity register has been read in this run, so it has one.
+    readable: Cell<bool>,
     reported: Cell<bool>,
 }
 
@@ -70,18 +72,24 @@ impl<'a> Guard<'a> {
             deadline,
             sent: Cell::new(false),
             disturbed: Cell::new(false),
+            readable: Cell::new(false),
             reported: Cell::new(false),
         }
     }
 
     /// The product of what is plugged in now, and whether the controller itself told it
-    /// (otherwise it is the identity Linux read at some earlier time).
+    /// (otherwise it is the identity Linux read at some earlier time, which counts only on a
+    /// controller that has never shown its register).
     pub(crate) fn product(&self, bus: &mut dyn BusDevice) -> Option<(u32, bool)> {
         if plug_present(bus) != Some(true) {
             return None;
         }
         match rx_product(bus) {
-            Ok(live) => Some((live?, true)),
+            Ok(live) => {
+                self.readable.set(true);
+                Some((live?, true))
+            }
+            Err(_) if self.readable.get() => None,
             Err(_) => Some((self.hpm.cached_product()?, false)),
         }
     }
@@ -248,7 +256,12 @@ impl ReplugPort for LivePort<'_> {
             let mut value = [0u8; 4];
             self.bus.read_block(reg, &mut value).ok().map(|()| value)
         };
-        let idle = read(TPS_REG_MODE) == Some(*b"APP ") && read(TPS_REG_CMD1) == Some([0; 4]);
+        // "!CMD", left by a rejected command, is idle for the kernel as well.
+        let cmd1_idle = matches!(
+            read(TPS_REG_CMD1),
+            Some([0, 0, 0, 0] | [b'!', b'C', b'M', b'D'])
+        );
+        let idle = cmd1_idle && read(TPS_REG_MODE) == Some(*b"APP ");
         Look {
             attached: self.guard.product(&mut *self.bus).is_some(),
             idle,
@@ -528,6 +541,18 @@ mod tests {
         fake.world().cached = None;
         assert!(matches!(
             check(&fake),
+            Err(Error::WrongPartner { found: None, .. })
+        ));
+    }
+
+    #[test]
+    fn linux_does_not_stand_in_for_a_register_that_was_readable() {
+        let fake = Fake::new(MINI);
+        let guard = Guard::new(&fake, Some(MINI), Instant::now() + Duration::from_secs(60));
+        guard.check(&mut *fake.open().unwrap()).unwrap();
+        fake.world().live = None;
+        assert!(matches!(
+            guard.check(&mut *fake.open().unwrap()),
             Err(Error::WrongPartner { found: None, .. })
         ));
     }

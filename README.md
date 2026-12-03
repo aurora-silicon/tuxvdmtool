@@ -88,9 +88,9 @@ tuxvdmtool -c "USB-C Right" --expect-product 0x73122087 reboot
 `/sys/class/typec/port*-partner/identity/product` shows it. Before LOCK and right before every single
 VDM (the second one of `reboot serial`, resends and retries included), the plug has to be present and
 the product in the controller's identity register (0x48) has to be the expected one. Linux's own,
-cached identity must not contradict it. Where the controller does not have that register, only the
-cached identity is compared, and the output says so. `-c` selects one controller, and everything below
-works on that one only.
+cached identity must not contradict it. Where that register cannot be read, and has not been read
+before in the run, only the cached identity is compared, and the output says so. `-c` selects one
+controller, and everything below works on that one only.
 
 ### A missing partner, and time limits
 
@@ -117,18 +117,19 @@ the role toggling again until this side wins the source role.
 
 Nothing is sent later than `--deadline` seconds after the start (12 by default, longer than `--wait`),
 checked right before every VDM. Keep it below the timeout of whatever calls tuxvdmtool: a caller that
-has given up must not get a late VDM. `debugusb` waits 8 seconds for the device before it arms it
-again, so that second arm needs a longer deadline (30) after a reboot.
+has given up must not get a late VDM. Leave at least 20 seconds between the two, because the wait for
+an answer and leaving DBMa come after the last VDM; a run killed there can leave the port in DBMa.
+`debugusb` waits 8 seconds for the device before it arms it again, so that second arm needs a longer
+deadline (30) after a reboot.
 
 ### Reboots without an answer
 
 A target that resets at once does not answer the reboot VDM. That is a success only if the plug was
 there before LOCK, before the VDM and after the controller had sent it, and then goes away within
 three seconds with the controller still in DBMa, in a run that has not rebound or replugged the port.
-Everything weaker (the plug stays,
-the controller did not complete the command, ...) is `Unconfirmed`: check whether the target has
-booted anew. A reboot is never sent twice. `reboot serial` and `reboot debugusb` go on with their
-second part, and still end as `Unconfirmed`.
+Everything weaker (the plug stays, the controller did not complete the command, ...) is `Unconfirmed`:
+check whether the target has booted anew. A reboot, or `dfu`, is never sent twice. `reboot serial` and
+`reboot debugusb` go on with their second part, and still end as `Unconfirmed`.
 
 ### Exit codes
 
