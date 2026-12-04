@@ -10,8 +10,11 @@
  * of racing it on the bus.
  *
  *   command  write: 4CC + DATA1 bytes, executed whole by the driver
- *            (LOCK, DBMa, VDMs, DVEn, DISC only); read: resulting DATA1
+ *            (LOCK, DBMa, VDMs, DVEn, DISC, and Gaid on kernels that list
+ *            it); read: resulting DATA1
  *   regs     pread() with the register as offset, at most 64 bytes
+ *   replug   write: seconds (1..10) to disconnect the port for; only on
+ *            ports the driver can replug
  */
 
 use crate::cd321x::BusDevice;
@@ -21,13 +24,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
 
 pub(crate) const TIPD_DEBUGFS_ROOT: &str = "/sys/kernel/debug/usb/tipd";
 const MAX_BLOCK: usize = 64;
-/* Same budget the register-level path gives a busy CMD1 */
-const CMD_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct KernelBusDevice {
     name: String,
@@ -97,8 +96,18 @@ fn sysfs_device_in(sys_bus: &Path, name: &str) -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
+/// Have the kernel replug the port of `name`, and no other.
+pub(crate) fn replug_in(root: &Path, name: &str, seconds: u8) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(root.join(name).join("replug"))?
+        .write_all(seconds.to_string().as_bytes())
+}
+
 fn map_errno(err: std::io::Error) -> Error {
     match err.raw_os_error() {
+        /* CMD1 still busy, e.g. the controller finishing its own VDM traffic */
+        Some(libc_errno::EBUSY) => Error::ControllerBusy,
         Some(libc_errno::ETIMEDOUT) => Error::ControllerTimeout,
         Some(libc_errno::EINVAL) | Some(libc_errno::EPERM) => Error::TypecController,
         Some(libc_errno::EOPNOTSUPP) => Error::FeatureMissing,
@@ -141,31 +150,20 @@ impl KernelBusDevice {
             return Err(Error::InvalidArgument);
         }
         let request = [cmd.as_slice(), data].concat();
-        let start = Instant::now();
-        loop {
-            /* One write() is one command: the driver rejects partial requests. */
-            match self.command.write(&request) {
-                Ok(n) if n == request.len() => break,
-                Ok(n) => {
-                    error!("Short write of {n}/{} bytes to tipd command", request.len());
-                    return Err(Error::Io(ErrorKind::WriteZero.into()));
-                }
-                Err(err) if err.raw_os_error() == Some(libc_errno::EBUSY) => {
-                    /* CMD1 still busy, e.g. the controller finishing its own VDM traffic */
-                    if start.elapsed() > CMD_IDLE_TIMEOUT {
-                        debug!("{}: CMD1 stayed busy", self.name);
-                        return Err(Error::ControllerTimeout);
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    debug!(
-                        "{}: {} failed: {err}",
-                        self.name,
-                        String::from_utf8_lossy(cmd)
-                    );
-                    return Err(map_errno(err));
-                }
+        /* One write() is one command: the driver rejects partial requests. */
+        match self.command.write(&request) {
+            Ok(n) if n == request.len() => {}
+            Ok(n) => {
+                error!("Short write of {n}/{} bytes to tipd command", request.len());
+                return Err(Error::Io(ErrorKind::WriteZero.into()));
+            }
+            Err(err) => {
+                debug!(
+                    "{}: {} failed: {err}",
+                    self.name,
+                    String::from_utf8_lossy(cmd)
+                );
+                return Err(map_errno(err));
             }
         }
 
@@ -185,15 +183,7 @@ impl KernelBusDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn scratch(tag: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("tuxvdmtool-{tag}-{nonce}"))
-    }
+    use crate::testing::scratch;
 
     #[test]
     fn lists_only_directories_with_a_command_file() {
@@ -269,5 +259,16 @@ mod tests {
         assert_eq!(fs::read(dir.join("command")).unwrap(), b"DBMa\x01");
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn maps_the_errors_of_the_command_node() {
+        let errno = |errno| map_errno(std::io::Error::from_raw_os_error(errno));
+        assert!(matches!(errno(16), Error::ControllerBusy));
+        assert!(matches!(errno(110), Error::ControllerTimeout));
+        assert!(matches!(errno(1), Error::TypecController));
+        assert!(matches!(errno(22), Error::TypecController));
+        assert!(matches!(errno(95), Error::FeatureMissing));
+        assert!(matches!(errno(5), Error::Io(_)));
     }
 }
