@@ -623,6 +623,37 @@ mod tests {
         assert_eq!(fake.world().rx_reads, [29, 29]);
     }
 
+    /// One VDM in a session of its own, with the receive status register as given.
+    fn one_vdm(fake: &Fake) -> Result<()> {
+        let guard = guard(fake);
+        let mut device = Device::new(fake.open()?, "J700", &guard)?;
+        let result = device.vdms(VdmSopType::Sop, &[0x1234_8001, 0x105]);
+        device.finish(result)
+    }
+
+    #[test]
+    fn vdms_accepts_ack_after_rx_sequence_wraps() {
+        let fake = Fake::new(MINI);
+        fake.world().vdm_rx[0] = u8::MAX;
+        one_vdm(&fake).unwrap();
+        assert_eq!(fake.world().rx_reads, [29, 29]);
+    }
+
+    #[test]
+    fn vdms_rejects_a_fresh_reply_for_a_different_command() {
+        let fake = Fake::new(MINI);
+        fake.world().replies.push_back(Reply::WrongHeader);
+        assert!(matches!(one_vdm(&fake), Err(Error::VdmRejected)));
+    }
+
+    #[test]
+    fn vdms_times_out_with_an_ack_from_the_previous_exchange() {
+        let fake = Fake::new(MINI);
+        fake.world().vdm_rx[1..5].copy_from_slice(&0x1234_8041u32.to_le_bytes());
+        fake.world().replies.push_back(Reply::Silent);
+        assert!(matches!(one_vdm(&fake), Err(Error::VdmReplyTimeout)));
+    }
+
     /// A reboot VDM without an answer.  The plug is read before LOCK, before the VDM, and
     /// then until it is gone or the time is over.
     fn unanswered(reply: Reply, plug_reads: &[bool]) -> Result<()> {
