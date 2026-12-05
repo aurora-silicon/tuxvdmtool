@@ -18,6 +18,9 @@ KISD=${KISD:-/usr/local/bin/kisd}
 TUXVDMTOOL=${TUXVDMTOOL:-tuxvdmtool}
 KIS_CHANNEL=${KIS_CHANNEL:-1}
 KIS_LOGDIR=${KIS_LOGDIR:-/var/log/kis-bridge}
+KIS_REBOOT_DEADLINE=${KIS_REBOOT_DEADLINE:-12}
+KIS_DEBUGUSB_DEADLINE=${KIS_DEBUGUSB_DEADLINE:-30}
+KIS_CLEANUP_MARGIN=${KIS_CLEANUP_MARGIN:-25}
 HERE=$(dirname "$(readlink -f "$0")")
 CATCH=${KIS_CATCH:-$HERE/kis-catch.py}
 KIS_PYTHON=${KIS_PYTHON:-python3}
@@ -78,15 +81,26 @@ partner_matches() {
 }
 
 vdm() {  # CONNECTOR PID
-  local c=$1 pid=$2 port identity result i
+  local c=$1 pid=$2 port identity result i rc reboot_timeout debugusb_timeout
   [[ $pid =~ ^0[xX][0-9a-fA-F]{4}$ ]] && (( pid )) || die "PID must be a nonzero four-digit hexadecimal USB PD product ID (0xNNNN)"
+  [[ $KIS_REBOOT_DEADLINE =~ ^[0-9]+$ ]] && (( KIS_REBOOT_DEADLINE > 0 )) || die "KIS_REBOOT_DEADLINE must be a positive integer"
+  [[ $KIS_DEBUGUSB_DEADLINE =~ ^[0-9]+$ ]] && (( KIS_DEBUGUSB_DEADLINE > 0 )) || die "KIS_DEBUGUSB_DEADLINE must be a positive integer"
+  [[ $KIS_CLEANUP_MARGIN =~ ^[0-9]+$ ]] && (( KIS_CLEANUP_MARGIN >= 20 )) || die "KIS_CLEANUP_MARGIN must be at least 20 seconds for reply wait and DBMa cleanup"
+  reboot_timeout=$((KIS_REBOOT_DEADLINE + KIS_CLEANUP_MARGIN))
+  debugusb_timeout=$((KIS_DEBUGUSB_DEADLINE + KIS_CLEANUP_MARGIN))
   port=$(typec_port "$c") || die "use the exact, unique USB-C connector label on the host"
   identity=$port-partner/identity
   partner_matches "$identity" "$pid" || die "cannot verify Apple partner product $pid on $c"
   # One 'reboot debugusb' call skips the reboot on its retry path and then arms a target that
   # never rebooted; the two steps separately, the arm repeated, is what works (J615 from an M1 Pro).
+  # Pass an explicit --deadline and keep the caller timeout at least 20 s longer so tuxvdmtool
+  # always finishes its reply wait and DBMa exit cleanly.
   echo "$(ts) VDM reboot ($c)"
-  timeout 20 "$TUXVDMTOOL" --connector "$c" reboot 2>&1 | grep -E 'acknowledged|ERROR' | tail -2
+  timeout "$reboot_timeout" "$TUXVDMTOOL" --connector "$c" --deadline "$KIS_REBOOT_DEADLINE" reboot 2>&1 \
+    | grep -E 'acknowledged|ERROR' | tail -2
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" -eq 46 ]; then die "reboot left controller stuck in DBMa on $c (rc=46)"; fi
+  if [ "$rc" -eq 124 ]; then die "reboot timed out after ${reboot_timeout}s on $c (VDM cleanup may be incomplete)"; fi
   for i in $(seq 1 40); do
     result=0
     partner_matches "$identity" "$pid" || result=$?
@@ -94,7 +108,10 @@ vdm() {  # CONNECTOR PID
       1) die "partner identity changed on $c" ;;
       2) sleep 0.3; continue ;;
     esac
-    timeout 6 "$TUXVDMTOOL" --connector "$c" debugusb >/dev/null 2>&1
+    rc=0
+    timeout "$debugusb_timeout" "$TUXVDMTOOL" --connector "$c" --deadline "$KIS_DEBUGUSB_DEADLINE" debugusb >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 46 ]; then die "debugusb arm $i left controller stuck in DBMa on $c (rc=46)"; fi
+    if [ "$rc" -eq 124 ]; then die "debugusb arm $i timed out after ${debugusb_timeout}s on $c (VDM cleanup may be incomplete)"; fi
     if debugusb_up; then echo "$(ts) DebugUSB up after arm $i"; return 0; fi
     sleep 0.3
   done
