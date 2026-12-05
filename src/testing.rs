@@ -39,6 +39,8 @@ pub(crate) enum Reply {
     Busy,
     Rejected,
     IoError,
+    /// A fresh reply whose header answers some other command
+    WrongHeader,
 }
 
 type Hook = Box<dyn FnOnce(&mut World)>;
@@ -68,7 +70,7 @@ pub(crate) struct World {
     pub(crate) after: Vec<(&'static str, Hook)>,
     pub(crate) log: Vec<String>,
     pub(crate) rx_reads: Vec<usize>,
-    vdm_rx: [u8; 29],
+    pub(crate) vdm_rx: [u8; 29],
 }
 
 impl World {
@@ -133,6 +135,9 @@ impl World {
         match reply {
             Reply::Ack => self.vdm_rx[1..5].copy_from_slice(&(header | 0x40).to_le_bytes()),
             Reply::Nak => self.vdm_rx[1..5].copy_from_slice(&(header | 0x80).to_le_bytes()),
+            Reply::WrongHeader => {
+                self.vdm_rx[1..5].copy_from_slice(&((header | 0x40) ^ 1).to_le_bytes())
+            }
             Reply::Timeout => return Err(Error::ControllerTimeout),
             Reply::IoError => return Err(Error::Io(std::io::Error::from_raw_os_error(5))),
             _ => return Ok(()),
