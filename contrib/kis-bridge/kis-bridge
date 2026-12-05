@@ -80,14 +80,26 @@ partner_matches() {
   (( (header & 0xffff) == 0x05ac && ((product >> 16) & 0xffff) == expected ))
 }
 
+parse_u32_secs() {
+  local raw=$1 min=$2 max=$3 stripped
+  [[ $raw =~ ^[0-9]+$ ]] || return 1
+  stripped=${raw#"${raw%%[!0]*}"}
+  stripped=${stripped:-0}
+  (( ${#stripped} <= 10 )) || return 1
+  (( stripped >= min && stripped <= max )) || return 1
+  printf '%s\n' "$stripped"
+}
+
 vdm() {  # CONNECTOR PID
   local c=$1 pid=$2 port identity result i rc reboot_deadline debugusb_deadline cleanup_margin reboot_timeout debugusb_timeout
+  local u32_max=4294967295
   [[ $pid =~ ^0[xX][0-9a-fA-F]{4}$ ]] && (( pid )) || die "PID must be a nonzero four-digit hexadecimal USB PD product ID (0xNNNN)"
-  [[ $KIS_REBOOT_DEADLINE =~ ^[0-9]+$ ]] && (( (reboot_deadline = 10#$KIS_REBOOT_DEADLINE) > 0 )) || die "KIS_REBOOT_DEADLINE must be a positive integer"
-  [[ $KIS_DEBUGUSB_DEADLINE =~ ^[0-9]+$ ]] && (( (debugusb_deadline = 10#$KIS_DEBUGUSB_DEADLINE) > 0 )) || die "KIS_DEBUGUSB_DEADLINE must be a positive integer"
-  [[ $KIS_CLEANUP_MARGIN =~ ^[0-9]+$ ]] && (( (cleanup_margin = 10#$KIS_CLEANUP_MARGIN) >= 20 )) || die "KIS_CLEANUP_MARGIN must be at least 20 seconds for reply wait and DBMa cleanup"
+  reboot_deadline=$(parse_u32_secs "$KIS_REBOOT_DEADLINE" 1 "$u32_max") || die "KIS_REBOOT_DEADLINE must be an integer in 1..$u32_max"
+  debugusb_deadline=$(parse_u32_secs "$KIS_DEBUGUSB_DEADLINE" 1 "$u32_max") || die "KIS_DEBUGUSB_DEADLINE must be an integer in 1..$u32_max"
+  cleanup_margin=$(parse_u32_secs "$KIS_CLEANUP_MARGIN" 20 "$u32_max") || die "KIS_CLEANUP_MARGIN must be an integer in 20..$u32_max for reply wait and DBMa cleanup"
   reboot_timeout=$((reboot_deadline + cleanup_margin))
   debugusb_timeout=$((debugusb_deadline + cleanup_margin))
+  (( reboot_timeout <= u32_max && debugusb_timeout <= u32_max )) || die "VDM deadline plus KIS_CLEANUP_MARGIN must not exceed $u32_max seconds"
   port=$(typec_port "$c") || die "use the exact, unique USB-C connector label on the host"
   identity=$port-partner/identity
   partner_matches "$identity" "$pid" || die "cannot verify Apple partner product $pid on $c"

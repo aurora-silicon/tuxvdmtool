@@ -47,6 +47,14 @@ run_case() {
 
   local expected_line
   for expected_line in "$@"; do
+    if [ "$expected_line" = "__NO_CALLS__" ]; then
+      if [ -s "$out" ]; then
+        echo "FAIL [$desc]: expected zero VDM calls, got:" >&2
+        cat "$out" >&2
+        exit 1
+      fi
+      continue
+    fi
     if ! grep -Fxq "$expected_line" "$out"; then
       echo "FAIL [$desc]: missing expected call: $expected_line" >&2
       echo "Actual calls:" >&2
@@ -74,13 +82,20 @@ KIS_REBOOT_DEADLINE=08 KIS_DEBUGUSB_DEADLINE=09 KIS_CLEANUP_MARGIN=020 \
   "28 fake-tuxvdmtool --connector USB-C 1 --deadline 8 reboot" \
   "29 fake-tuxvdmtool --connector USB-C 1 --deadline 9 debugusb"
 
-# 4. Reject zero / too-small margin / non-numeric
-KIS_REBOOT_DEADLINE=000 run_case "reject zero reboot deadline" 1
-KIS_DEBUGUSB_DEADLINE=0 run_case "reject zero debugusb deadline" 1
-KIS_CLEANUP_MARGIN=019 run_case "reject margin < 20 (019)" 1
-KIS_REBOOT_DEADLINE=12s run_case "reject non-numeric" 1
+# 4. Reject zero / too-small margin / non-numeric (zero VDM calls)
+KIS_REBOOT_DEADLINE=000 run_case "reject zero reboot deadline" 1 __NO_CALLS__
+KIS_DEBUGUSB_DEADLINE=0 run_case "reject zero debugusb deadline" 1 __NO_CALLS__
+KIS_CLEANUP_MARGIN=019 run_case "reject margin < 20 (019)" 1 __NO_CALLS__
+KIS_REBOOT_DEADLINE=12s run_case "reject non-numeric" 1 __NO_CALLS__
 
-# 5. Fail fast on exit 46 (StuckInDbma) and exit 124 (outer timeout)
+# 5. Reject out-of-range u32 / int64-overflow / sum-overflow inputs (zero VDM calls)
+KIS_REBOOT_DEADLINE=12000000000 run_case "reject reboot > u32::MAX (12000000000)" 1 __NO_CALLS__
+KIS_DEBUGUSB_DEADLINE=4294967296 run_case "reject debugusb > u32::MAX" 1 __NO_CALLS__
+KIS_CLEANUP_MARGIN=9223372036854775807 run_case "reject margin near int64 max" 1 __NO_CALLS__
+KIS_REBOOT_DEADLINE=4294967295 KIS_CLEANUP_MARGIN=25 run_case "reject reboot+margin > u32::MAX" 1 __NO_CALLS__
+KIS_DEBUGUSB_DEADLINE=4294967280 KIS_CLEANUP_MARGIN=20 run_case "reject debugusb+margin > u32::MAX" 1 __NO_CALLS__
+
+# 6. Fail fast on exit 46 (StuckInDbma) and exit 124 (outer timeout)
 TEST_REBOOT_RC=46 run_case "abort on reboot exit 46" 1
 TEST_REBOOT_RC=124 run_case "abort on reboot exit 124" 1
 TEST_DEBUGUSB_RC=46 run_case "abort on debugusb exit 46" 1
