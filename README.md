@@ -71,7 +71,7 @@ SUBCOMMANDS:
     serial           enter serial mode on both ends
 ```
 
-Use `/dev/ttySAC0` on the local machine as your serial device. To use it with m1n1, `export M1N1DEVICE=/dev/ttySAC0`.
+Use `/dev/ttySAC0` on the local machine as your serial device. To use it with aura, `export AURADEVICE=/dev/ttySAC0`.
 
 For typical development, the command you want to use is `tuxvdmtool reboot serial`. This will reboot the target, and immediately put it back into serial mode, with the right timing to make it work.
 
