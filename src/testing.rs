@@ -27,7 +27,7 @@ pub(crate) fn scratch(tag: &str) -> PathBuf {
 }
 
 /// What becomes of a VDM.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Reply {
     Ack,
     Nak,

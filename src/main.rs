@@ -355,7 +355,7 @@ fn cli() -> clap::Command<'static> {
                 .required(false),
         )
         .arg(
-            clap::arg!(--"no-retry" "Send the command once: no HPM recovery and resend when the VDM gets no reply. A reboot the target performs before it replies is otherwise sent a second time.")
+            clap::arg!(--"no-retry" "Send every VDM at most once: no HPM rebind and resend after a VDM gets no reply or DebugUSB does not enumerate, and no resubmit of the serial or DebugUSB arm after a controller timeout. A reboot VDM is never sent twice, with or without this.")
                 .action(clap::ArgAction::SetTrue),
         )
         .subcommand(
