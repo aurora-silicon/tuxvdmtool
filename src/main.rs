@@ -327,6 +327,7 @@ fn options(matches: &clap::ArgMatches, start: Instant) -> Result<Options> {
         expected,
         wait,
         deadline: start + deadline,
+        no_retry: matches.get_flag("no-retry"),
     })
 }
 
@@ -352,6 +353,10 @@ fn cli() -> clap::Command<'static> {
         .arg(
             clap::arg!(--deadline <SECONDS> "Send nothing later than this after the start, and in particular not after a caller's own timeout. [default: 12]")
                 .required(false),
+        )
+        .arg(
+            clap::arg!(--"no-retry" "Send every VDM at most once: no HPM rebind and resend after a VDM gets no reply or DebugUSB does not enumerate, and no resubmit of the serial or DebugUSB arm after a controller timeout. A reboot VDM is never sent twice, with or without this.")
+                .action(clap::ArgAction::SetTrue),
         )
         .subcommand(
             clap::Command::new("reboot")
@@ -537,6 +542,19 @@ mod tests {
         let (command, options, deadline) = parse(&["reboot"]).unwrap();
         assert_eq!(command, Command::Reboot);
         assert_eq!((options.expected, options.wait), (None, None));
+        assert!(!options.no_retry);
+        let once = [
+            "-c",
+            "USB-C Left Front",
+            "--expect-product",
+            "0x73213102",
+            "--no-retry",
+            "reboot",
+        ];
+        let (command, options, _) = parse(&once).unwrap();
+        assert_eq!(command, Command::Reboot);
+        assert_eq!(options.expected, Some(0x73213102));
+        assert!(options.no_retry);
         assert!(deadline < Duration::from_secs(15));
 
         let product = ["--expect-product", "0x74223068"];

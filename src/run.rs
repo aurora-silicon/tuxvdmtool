@@ -73,11 +73,14 @@ pub(crate) struct Options {
     pub(crate) wait: Option<Duration>,
     /// Send nothing after this.
     pub(crate) deadline: Instant,
+    /// Send every VDM at most once: no rebind and resend after a missing reply, and no
+    /// resubmit of an arm the controller did not complete.
+    pub(crate) no_retry: bool,
 }
 
 pub(crate) fn run(hpm: &dyn Hpm, code: &str, command: Command, options: &Options) -> Result<()> {
     let guard = Guard::new(hpm, options.expected, options.deadline);
-    match run_guarded(&guard, code, command, options.wait) {
+    match run_guarded(&guard, code, command, options.wait, options.no_retry) {
         // A refusal or a timeout after something was sent must not read as "nothing sent".
         Err(err) if guard.sent.get() && !err.is_definite() => {
             Err(Error::Unconfirmed(err.to_string()))
@@ -86,15 +89,25 @@ pub(crate) fn run(hpm: &dyn Hpm, code: &str, command: Command, options: &Options
     }
 }
 
-fn run_guarded(guard: &Guard, code: &str, command: Command, wait: Option<Duration>) -> Result<()> {
+fn run_guarded(
+    guard: &Guard,
+    code: &str,
+    command: Command,
+    wait: Option<Duration>,
+    no_retry: bool,
+) -> Result<()> {
     let mut partner = None;
     if command.sends_vdm() {
         partner = find_partner(guard, wait)?;
     }
 
-    let mut result = execute(guard, code, command);
+    let mut result = execute(guard, code, command, no_retry);
     let mut unconfirmed = None;
+    if no_retry && let Err(Error::VdmReplyTimeout | Error::Unconfirmed(_)) = result {
+        warn!("VDM got no reply, or the controller did not complete it; --no-retry: not resending");
+    }
     if let Err(Error::VdmReplyTimeout | Error::Unconfirmed(_)) = result
+        && !no_retry
         && let Some(retry) = command.retry()
     {
         warn!("VDM received no reply; rebinding the selected HPM before one retry ({retry:?})");
@@ -102,15 +115,18 @@ fn run_guarded(guard: &Guard, code: &str, command: Command, wait: Option<Duratio
             unconfirmed = Some(reason);
         }
         rebind(guard, partner)?;
-        result = execute(guard, code, retry);
+        result = execute(guard, code, retry, no_retry);
     }
     result?;
 
     if command.arms_debugusb() && !guard.hpm.wait_for_debugusb()? {
         warn!("DebugUSB VDM was acknowledged, but no USB device enumerated");
+        if no_retry {
+            return Err(Error::DebugUsbEnumerationTimeout);
+        }
         warn!("Retrying only the DebugUSB arm after rebinding the selected HPM");
         rebind(guard, partner)?;
-        execute(guard, code, DebugUsb)?;
+        execute(guard, code, DebugUsb, no_retry)?;
         if !guard.hpm.wait_for_debugusb()? {
             error!("DebugUSB never enumerated after an acknowledged VDM and one scoped recovery");
             return Err(Error::DebugUsbEnumerationTimeout);
@@ -121,8 +137,8 @@ fn run_guarded(guard: &Guard, code: &str, command: Command, wait: Option<Duratio
     unconfirmed.map_or(Ok(()), |reason| Err(Error::Unconfirmed(reason)))
 }
 
-/// One session with the controller.
-fn execute(guard: &Guard, code: &str, command: Command) -> Result<()> {
+/// One session with the controller.  With `no_retry`, no VDM in it is submitted twice.
+fn execute(guard: &Guard, code: &str, command: Command, no_retry: bool) -> Result<()> {
     let mut bus = guard.hpm.open()?;
     if command == ResetController {
         // This concerns only the local controller, so it needs no partner.
@@ -136,10 +152,12 @@ fn execute(guard: &Guard, code: &str, command: Command) -> Result<()> {
     let result = match command {
         Nop | ResetController => Ok(()),
         Reboot => device.reboot(),
-        RebootSerial => device.reboot_wait().and_then(|()| device.serial()),
-        RebootDebugUsb => device.reboot_wait().and_then(|()| device.debugusb()),
-        Serial => device.serial(),
-        DebugUsb => device.debugusb(),
+        RebootSerial => device.reboot_wait().and_then(|()| device.serial(no_retry)),
+        RebootDebugUsb => device
+            .reboot_wait()
+            .and_then(|()| device.debugusb(no_retry)),
+        Serial => device.serial(no_retry),
+        DebugUsb => device.debugusb(no_retry),
         Dfu => device.dfu(),
         Disconnect => device.disconnect(),
     };
@@ -214,6 +232,7 @@ mod tests {
             expected,
             wait,
             deadline: Instant::now() + Duration::from_secs(60),
+            no_retry: false,
         }
     }
 
@@ -536,6 +555,53 @@ mod tests {
                 assert_eq!(fake.world().log.contains(&"rebind".to_string()), rebinds);
                 assert_eq!(&fake.world().mode, b"DBMa");
             }
+        }
+    }
+
+    #[test]
+    fn no_retry_sends_every_command_once() {
+        use Reply::{Ack, Silent, Timeout};
+        // Without a reply, the serial or DebugUSB arm after a reboot would be the retry.  An
+        // arm the controller took and did not complete would be submitted again.
+        let cases: [(Command, &[Reply], &[&str], &str); 12] = [
+            (Reboot, &[Silent], &["reboot"], "no reply"),
+            (Reboot, &[Timeout], &["reboot"], "did not complete"),
+            (RebootSerial, &[Silent], &["reboot"], "no reply"),
+            (RebootSerial, &[Timeout], &["reboot"], "did not complete"),
+            (RebootDebugUsb, &[Silent], &["reboot"], "no reply"),
+            (RebootDebugUsb, &[Timeout], &["reboot"], "did not complete"),
+            (Serial, &[Silent], &["serial"], "VdmReplyTimeout"),
+            (Serial, &[Timeout], &["serial"], "ControllerTimeout"),
+            (DebugUsb, &[Silent], &["debugusb"], "VdmReplyTimeout"),
+            (DebugUsb, &[Timeout], &["debugusb"], "ControllerTimeout"),
+            (
+                RebootSerial,
+                &[Ack, Timeout],
+                &["reboot", "serial"],
+                "ControllerTimeout",
+            ),
+            (
+                RebootDebugUsb,
+                &[Ack, Timeout],
+                &["reboot", "debugusb"],
+                "ControllerTimeout",
+            ),
+        ];
+        for (command, replies, sent, why) in cases {
+            let fake = Fake::new(MINI);
+            fake.world().replies.extend(replies);
+            let mut once = options(Some(MINI), None);
+            once.no_retry = true;
+            let result = run(&fake, "J700", command, &once);
+            assert!(
+                matches!(&result, Err(Error::Unconfirmed(text)) if text.contains(why)),
+                "{command:?} {replies:?}: {result:?}"
+            );
+            assert_eq!(fake.world().vdms(), sent, "{command:?} {replies:?}");
+            assert!(
+                !fake.world().log.contains(&"rebind".to_string()),
+                "{command:?} {replies:?}"
+            );
         }
     }
 

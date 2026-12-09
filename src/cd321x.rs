@@ -414,21 +414,32 @@ impl<'a> Device<'a> {
         Ok(())
     }
 
-    pub(crate) fn serial(&mut self) -> Result<()> {
-        let vdos: [u32; 2] = [0x5ac8012, 0x1840306];
-        info!("Putting target into serial mode...");
+    /// Send the serial or DebugUSB arm.  Right after a reconnect the controller can still be
+    /// busy, or not complete the VDM, so it is submitted again for a while.  With `no_retry`,
+    /// a VDM the controller took but did not complete is not submitted again: it may have
+    /// gone out.
+    fn arm(&mut self, vdos: &[u32], no_retry: bool) -> Result<()> {
         let start = Instant::now();
         loop {
-            match self.vdms(VdmSopType::SopStar, &vdos) {
-                Ok(()) => break,
+            match self.vdms(VdmSopType::SopStar, vdos) {
+                Err(Error::ControllerTimeout) if no_retry => {
+                    warn!("The controller did not complete the VDM; --no-retry: not resubmitting");
+                    return Err(Error::ControllerTimeout);
+                }
                 Err(Error::ControllerTimeout | Error::ControllerBusy)
                     if start.elapsed() < RECONNECT_TIMEOUT =>
                 {
                     thread::sleep(Duration::from_millis(20));
                 }
-                Err(err) => return Err(err),
+                result => return result,
             }
         }
+    }
+
+    pub(crate) fn serial(&mut self, no_retry: bool) -> Result<()> {
+        let vdos: [u32; 2] = [0x5ac8012, 0x1840306];
+        info!("Putting target into serial mode...");
+        self.arm(&vdos, no_retry)?;
         info!("Putting local end into serial mode... ");
         if self.get_mode()? != TpsMode::Dbma {
             return Err(Error::TypecController);
@@ -436,21 +447,10 @@ impl<'a> Device<'a> {
         self.dven(&vdos[1..2])
     }
 
-    pub(crate) fn debugusb(&mut self) -> Result<()> {
+    pub(crate) fn debugusb(&mut self, no_retry: bool) -> Result<()> {
         let vdos: [u32; 2] = [0x5ac8012, 0x1824606];
         info!("Putting target into DebugUSB mode...");
-        let start = Instant::now();
-        loop {
-            match self.vdms(VdmSopType::SopStar, &vdos) {
-                Ok(()) => return Ok(()),
-                Err(Error::ControllerTimeout | Error::ControllerBusy)
-                    if start.elapsed() < RECONNECT_TIMEOUT =>
-                {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        self.arm(&vdos, no_retry)
     }
 
     pub(crate) fn disconnect(&mut self) -> Result<()> {
@@ -750,6 +750,41 @@ mod tests {
         fake.world().replies = vec![Reply::Busy, Reply::Busy, Reply::Ack].into();
         session(&fake, true).unwrap();
         assert_eq!(fake.world().vdms(), ["reboot"]);
+    }
+
+    /// The serial or DebugUSB arm, when the controller does not complete the first VDMs.
+    fn arm_after_a_timeout(debugusb: bool, no_retry: bool) -> (Result<()>, Vec<String>) {
+        let fake = Fake::new(MINI);
+        fake.world().replies.push_back(Reply::Timeout);
+        let guard = guard(&fake);
+        let result = Device::new(fake.open().unwrap(), "J700", &guard).and_then(|mut device| {
+            let result = match debugusb {
+                false => device.serial(no_retry),
+                true => device.debugusb(no_retry),
+            };
+            device.finish(result)
+        });
+        let vdms = fake
+            .world()
+            .vdms()
+            .iter()
+            .map(|vdm| vdm.to_string())
+            .collect();
+        (result, vdms)
+    }
+
+    #[test]
+    fn an_arm_the_controller_did_not_complete_is_submitted_again() {
+        for (debugusb, vdm) in [(false, "serial"), (true, "debugusb")] {
+            let (result, vdms) = arm_after_a_timeout(debugusb, false);
+            result.unwrap();
+            assert_eq!(vdms, [vdm, vdm]);
+
+            // With --no-retry it is not: the first one may have gone out.
+            let (result, vdms) = arm_after_a_timeout(debugusb, true);
+            assert!(matches!(result, Err(Error::ControllerTimeout)), "{vdm}");
+            assert_eq!(vdms, [vdm]);
+        }
     }
 
     #[test]
