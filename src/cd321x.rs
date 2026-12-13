@@ -26,10 +26,36 @@ pub(crate) trait BusDevice {
     }
 }
 
+/*
+ * Reboot handshake timing, the values of macvdmtool's WaitConnected().  Neither wait has a
+ * signal this tool can read instead: the tipd driver owns the controller's interrupt and
+ * clears INT_EVENT, so no latched plug event is left to read, and POWER_STATUS cannot tell
+ * the old contract from the new one until the old one has dropped.  After the reconnect the
+ * target's acknowledgement of the next VDM is the only sign that it is ready for one.
+ */
+/// Time the target gets to drop its contract after acknowledging the reboot VDM.
+const REBOOT_DROP_WAIT: Duration = ms(1000, 10);
+/// How long the connection bit is polled for the target's new contract.
 const RECONNECT_TIMEOUT: Duration = ms(3000, 100);
+/// Interval between reads of the connection bit and reset/restore polls.
 const POLL_WAIT: Duration = ms(100, 10);
-const RECONNECT_WAIT: Duration = ms(1000, 10);
+/// Interval between reads of the connection bit during reconnect.
+const RECONNECT_POLL: Duration = POLL_WAIT;
+/// Time the target gets after its new contract before the next VDM is sent.
+const CONTRACT_SETTLE_WAIT: Duration = ms(1000, 10);
+
+/// Command budget of the kernel tipd driver's tps6598x_exec_cmd().
+const CMD_TIMEOUT: Duration = ms(1000, 100);
+/// VDMs budget, as in the kernel tipd debugfs command table.
+const VDMS_TIMEOUT: Duration = ms(200, 50);
+/// How long CMD1 may stay busy with the controller's own work before a command is written.
 const CMD_IDLE_TIMEOUT: Duration = ms(2000, 100);
+/// Interval between reads of CMD1 while it is busy before a command is written.
+const CMD_IDLE_POLL: Duration = ms(10, 1);
+/// MODE follows a completed DBMa command within this time (the kernel's cd321x_wait_dbma()).
+const MODE_SWITCH_TIMEOUT: Duration = ms(100, 20);
+/// Interval between reads of MODE while it switches (the kernel's cd321x_wait_dbma()).
+const MODE_SWITCH_POLL: Duration = ms(1, 1);
 /// How long a target that did not answer a reboot VDM gets to leave the port.
 const DEPARTURE_WAIT: Duration = ms(3000, 200);
 /// Reads without a plug in a row that mean it is gone.
@@ -48,6 +74,8 @@ const TPS_REG_VDM_RX_STATUS: u8 = 0x4d;
 const TPS_REG_VDM_RX_STATUS_LEN: usize = 1 + 7 * 4;
 
 const VDM_REPLY_TIMEOUT: Duration = ms(2000, 100);
+/// Interval between reads of the VDM receive status while waiting for the reply.
+const VDM_REPLY_POLL: Duration = ms(10, 1);
 
 #[allow(dead_code)]
 enum VdmSopType {
@@ -174,9 +202,9 @@ impl<'a> Device<'a> {
     fn exec_cmd(&mut self, cmd_tag: &[u8; 4], in_data: &[u8]) -> Result<()> {
         let start = Instant::now();
         loop {
-            match self.exec_cmd_once(cmd_tag, in_data, Duration::from_secs(1)) {
+            match self.exec_cmd_once(cmd_tag, in_data, CMD_TIMEOUT) {
                 Err(Error::ControllerBusy) if start.elapsed() < CMD_IDLE_TIMEOUT => {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(CMD_IDLE_POLL);
                 }
                 result => return result,
             }
@@ -194,14 +222,13 @@ impl<'a> Device<'a> {
             return result;
         }
 
+        // "!CMD" is what an earlier unrecognized command left behind: the
+        // controller is idle (as the kernel tipd driver treats it too).
         let mut status_buf = [0u8; 4];
         self.bus_dev.read_block(TPS_REG_CMD1, &mut status_buf)?;
         match u32::from_le_bytes(status_buf) {
             0 => {}
-            val if is_invalid_cmd(val) => {
-                info!("Invalid Command");
-                return Err(Error::TypecController);
-            }
+            val if is_invalid_cmd(val) => {}
             _ => return Err(Error::ControllerBusy),
         }
 
@@ -248,11 +275,19 @@ impl<'a> Device<'a> {
     fn dbma(&mut self, debug: bool) -> Result<()> {
         let data: [u8; 1] = if debug { [1] } else { [0] };
         self.exec_cmd(b"DBMa", &data)?;
+        // The command completes before MODE has switched; the firmware
+        // reports the new mode once it is in it.
         let expected = if debug { TpsMode::Dbma } else { TpsMode::App };
-        if self.get_mode()? != expected {
-            return Err(Error::TypecController);
+        let start = Instant::now();
+        loop {
+            if self.get_mode()? == expected {
+                return Ok(());
+            }
+            if start.elapsed() > MODE_SWITCH_TIMEOUT {
+                return Err(Error::TypecController);
+            }
+            thread::sleep(MODE_SWITCH_POLL);
         }
-        Ok(())
     }
 
     fn vdms(&mut self, sop: VdmSopType, vdos: &[u32]) -> Result<()> {
@@ -286,9 +321,9 @@ impl<'a> Device<'a> {
             self.bus_dev.read_block(TPS_REG_VDM_RX_STATUS, &mut reply)?;
             // Nothing may come between this check and the one try to submit the VDM.
             self.guard.check(&mut *self.bus_dev)?;
-            match self.exec_cmd_once(b"VDMs", &data, Duration::from_millis(200)) {
+            match self.exec_cmd_once(b"VDMs", &data, VDMS_TIMEOUT) {
                 Err(Error::ControllerBusy) if start.elapsed() < CMD_IDLE_TIMEOUT => {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(CMD_IDLE_POLL);
                 }
                 // The controller, or the kernel, did not take it
                 Err(
@@ -313,7 +348,7 @@ impl<'a> Device<'a> {
                 error!("Target did not reply to VDM (RX status remained {rx_status:#04x})");
                 return Err(Error::VdmReplyTimeout);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(VDM_REPLY_POLL);
         }
 
         let reply_header = u32::from_le_bytes(reply[1..5].try_into().unwrap());
@@ -397,27 +432,28 @@ impl<'a> Device<'a> {
         /* Match macvdmtool: allow the target one second to reboot, then poll
          * for the fresh contract.  Requiring an observed disconnect races a
          * fast reconnect and misses the early serial/DebugUSB VDM window. */
-        thread::sleep(RECONNECT_WAIT);
+        thread::sleep(REBOOT_DROP_WAIT);
         let reconnect_start = Instant::now();
         loop {
             if self.check_connected().unwrap_or(false) {
                 break;
             }
-            thread::sleep(POLL_WAIT);
+            thread::sleep(RECONNECT_POLL);
             if reconnect_start.elapsed() > RECONNECT_TIMEOUT {
                 error!("Target did not reconnect after reboot");
                 return Err(Error::ReconnectTimeout);
             }
         }
-        thread::sleep(RECONNECT_WAIT);
+        thread::sleep(CONTRACT_SETTLE_WAIT);
         info!("Target reconnected");
         Ok(())
     }
 
     /// Send the serial or DebugUSB arm.  Right after a reconnect the controller can still be
-    /// busy, or not complete the VDM, so it is submitted again for a while.  With `no_retry`,
-    /// a VDM the controller took but did not complete is not submitted again: it may have
-    /// gone out.
+    /// busy, or not complete the VDM, so it is submitted again for a while.  Each attempt
+    /// starts by waiting for CMD1 to go idle, so no fixed delay goes between them.  With
+    /// `no_retry`, a VDM the controller took but did not complete is not submitted again: it
+    /// may have gone out.
     fn arm(&mut self, vdos: &[u32], no_retry: bool) -> Result<()> {
         let start = Instant::now();
         loop {
@@ -429,7 +465,7 @@ impl<'a> Device<'a> {
                 Err(Error::ControllerTimeout | Error::ControllerBusy)
                     if start.elapsed() < RECONNECT_TIMEOUT =>
                 {
-                    thread::sleep(Duration::from_millis(20));
+                    info!("VDMs did not complete in time; sending it again");
                 }
                 result => return result,
             }
@@ -835,5 +871,168 @@ mod tests {
             let (result, _) = reset(|world| world.mode = mode);
             assert!(matches!(result, Err(Error::ControllerTimeout)));
         }
+    }
+
+    type CommandLog = std::rc::Rc<std::cell::RefCell<Vec<(String, Vec<u8>)>>>;
+
+    /// A register-level transport (like raw i2c): CMD1 completes as soon as it is written,
+    /// MODE follows DBMa only after `mode_lag` further reads, and every VDMs is answered.
+    struct RegBus {
+        cmd1: [u8; 4],
+        mode: [u8; 4],
+        pending_mode: Option<([u8; 4], usize)>,
+        mode_lag: usize,
+        rx_status: [u8; 5],
+        data1: Vec<u8>,
+        log: CommandLog,
+    }
+
+    impl RegBus {
+        fn new(cmd1: &[u8; 4], mode: &[u8; 4], mode_lag: usize, log: CommandLog) -> Self {
+            RegBus {
+                cmd1: *cmd1,
+                mode: *mode,
+                pending_mode: None,
+                mode_lag,
+                rx_status: [0; 5],
+                data1: Vec::new(),
+                log,
+            }
+        }
+    }
+
+    impl BusDevice for RegBus {
+        fn write_block(&mut self, reg: u8, data: &[u8]) -> Result<()> {
+            match reg {
+                TPS_REG_DATA1 => self.data1 = data.to_vec(),
+                TPS_REG_CMD1 => {
+                    let data1 = std::mem::take(&mut self.data1);
+                    if data == b"DBMa" {
+                        let mode = if data1[0] != 0 { *b"DBMa" } else { *b"APP " };
+                        self.pending_mode = Some((mode, self.mode_lag));
+                    }
+                    if data == b"VDMs" {
+                        self.rx_status[0] = self.rx_status[0].wrapping_add(1);
+                        let header = u32::from_le_bytes(data1[1..5].try_into().unwrap()) | 0x40;
+                        self.rx_status[1..5].copy_from_slice(&header.to_le_bytes());
+                    }
+                    self.log
+                        .borrow_mut()
+                        .push((String::from_utf8_lossy(data).into_owned(), data1));
+                    self.cmd1 = [0; 4];
+                }
+                _ => return Err(Error::InvalidArgument),
+            }
+            Ok(())
+        }
+
+        fn read_block(&mut self, reg: u8, buf: &mut [u8]) -> Result<()> {
+            buf.fill(0);
+            match reg {
+                TPS_REG_CMD1 => buf.copy_from_slice(&self.cmd1),
+                TPS_REG_MODE => {
+                    if let Some((mode, left)) = self.pending_mode {
+                        if left == 0 {
+                            self.mode = mode;
+                            self.pending_mode = None;
+                        } else {
+                            self.pending_mode = Some((mode, left - 1));
+                        }
+                    }
+                    buf.copy_from_slice(&self.mode);
+                }
+                TPS_REG_VDM_RX_STATUS => buf[..5].copy_from_slice(&self.rx_status),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn commands(log: &CommandLog) -> Vec<String> {
+        log.borrow().iter().map(|(cmd, _)| cmd.clone()).collect()
+    }
+
+    #[test]
+    fn a_stale_invalid_command_in_cmd1_is_idle() {
+        let fake = Fake::new(MINI);
+        let guard = guard(&fake);
+        let log = CommandLog::default();
+        let bus = RegBus::new(b"!CMD", b"APP ", 0, log.clone());
+        let device = Device::new(Box::new(bus), "J700", &guard).unwrap();
+        drop(device);
+        assert_eq!(commands(&log), ["LOCK", "DBMa", "DBMa", "LOCK"]);
+    }
+
+    #[test]
+    fn waits_for_mode_to_follow_dbma() {
+        let fake = Fake::new(MINI);
+        let guard = guard(&fake);
+        let log = CommandLog::default();
+        let bus = RegBus::new(&[0; 4], b"APP ", 3, log.clone());
+        let mut device = Device::new(Box::new(bus), "J700", &guard).unwrap();
+        device.serial(false).unwrap();
+        drop(device);
+        assert_eq!(
+            commands(&log),
+            ["LOCK", "DBMa", "VDMs", "DVEn", "DBMa", "LOCK"]
+        );
+    }
+
+    #[test]
+    fn mode_that_never_switches_is_an_error() {
+        let fake = Fake::new(MINI);
+        let guard = guard(&fake);
+        let log = CommandLog::default();
+        let bus = RegBus::new(&[0; 4], b"APP ", usize::MAX, log.clone());
+        assert!(matches!(
+            Device::new(Box::new(bus), "J700", &guard),
+            Err(Error::TypecController)
+        ));
+    }
+
+    /// A command-level transport whose first VDMs misses its budget.
+    struct SlowVdmBus {
+        inner: RegBus,
+        vdms_timeouts: usize,
+    }
+
+    impl BusDevice for SlowVdmBus {
+        fn write_block(&mut self, reg: u8, data: &[u8]) -> Result<()> {
+            self.inner.write_block(reg, data)
+        }
+
+        fn read_block(&mut self, reg: u8, buf: &mut [u8]) -> Result<()> {
+            self.inner.read_block(reg, buf)
+        }
+
+        fn exec_cmd(&mut self, cmd: &[u8; 4], data: &[u8]) -> Option<Result<()>> {
+            if cmd == b"VDMs" && self.vdms_timeouts > 0 {
+                self.vdms_timeouts -= 1;
+                self.inner
+                    .log
+                    .borrow_mut()
+                    .push(("VDMs-timeout".into(), data.to_vec()));
+                return Some(Err(Error::ControllerTimeout));
+            }
+            let write = self
+                .inner
+                .write_block(TPS_REG_DATA1, data)
+                .and_then(|_| self.inner.write_block(TPS_REG_CMD1, cmd));
+            Some(write)
+        }
+    }
+
+    #[test]
+    fn a_vdms_that_misses_its_budget_is_sent_again() {
+        let fake = Fake::new(MINI);
+        let guard = guard(&fake);
+        let log = CommandLog::default();
+        let bus = SlowVdmBus {
+            inner: RegBus::new(&[0; 4], b"DBMa", 0, log.clone()),
+            vdms_timeouts: 2,
+        };
+        let mut device = Device::new(Box::new(bus), "J700", &guard).unwrap();
+        device.debugusb(false).unwrap();
+        assert_eq!(commands(&log), ["VDMs-timeout", "VDMs-timeout", "VDMs"]);
     }
 }
