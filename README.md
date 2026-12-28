@@ -18,7 +18,8 @@ Install Rust cargo and type `cargo build`.
 ## Usage
 
 Connect the two devices via their DFU ports. That's:
- - the rear port on MacBook Air and 13" MacBook Pro
+ - the rear port on MacBook Air (M1–M3) and 13" MacBook Pro
+ - the front port (farther from MagSafe) on MacBook Air (M4 and M5, 2025 and later)
  - the port next to the MagSafe connector on the 14" and 16" MacBook Pro
  - the port nearest to the power plug on Mac Mini (M1 and M2)
 
