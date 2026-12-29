@@ -20,8 +20,9 @@ Install Rust cargo and type `cargo build`.
 Connect the two devices via their DFU ports. That's:
  - the rear port on MacBook Air (M1–M3) and 13" MacBook Pro
  - the front port (farther from MagSafe) on MacBook Air (M4 and M5, 2025 and later)
- - the port next to the MagSafe connector on the 14" and 16" MacBook Pro
- - the port nearest to the power plug on Mac Mini (M1 and M2)
+ - the front port on the left side (farther from MagSafe) on the 14" MacBook Pro with M4, M5, or M6 (excluding Pro and Max)
+ - the port next to the MagSafe connector on all other 14" and 16" MacBook Pro models
+ - the port nearest to the power plug on Mac mini (M1 and M2), or the middle back USB-C port on Mac mini (M4 and later)
 
 You need to use a *USB 3.0 compatible* (SuperSpeed) Type C cable. USB 2.0-only cables, including most cables meant for charging, will not work, as they do not have the required pins. Thunderbolt cables work too.
 
